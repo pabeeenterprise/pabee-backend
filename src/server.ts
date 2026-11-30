@@ -382,12 +382,24 @@ async function allocateDailyToken(tx: Prisma.TransactionClient, vendorId: string
   return Number(rows[0].lastToken);
 }
 
-// Atomic, deadlock-free stock deduction + Auto-86
+export interface StockShortageAlert {
+  inventoryId: string;
+  name: string;
+  unit: string;
+  required: number;
+  availableBefore: number;
+  remainingAfter: number;
+  deficit: number;
+  status: 'INSUFFICIENT' | 'OUT_OF_STOCK';
+}
+
+// Non-blocking stock deduction: never rejects orders, never auto-hides dishes,
+// and returns a fresh alert on EVERY order that hits low/zero stock.
 async function deductInventoryAndAuto86(
   tx: Prisma.TransactionClient,
   vendorId: string,
   verifiedItems: VerifiedCartItem[]
-): Promise<void> {
+): Promise<StockShortageAlert[]> {
   const ingredientDemand = new Map<
     string,
     { name: string; unit: string; totalNeeded: number }
@@ -412,6 +424,7 @@ async function deductInventoryAndAuto86(
 
   // Deterministic lock order prevents PostgreSQL deadlocks under concurrent orders
   const sortedEntries = [...ingredientDemand.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const stockAlerts: StockShortageAlert[] = [];
 
   for (const [inventoryId, demand] of sortedEntries) {
     const deducted = await tx.inventoryItem.updateMany({
@@ -425,43 +438,52 @@ async function deductInventoryAndAuto86(
       },
     });
 
-    if (deducted.count !== 1) {
+    if (deducted.count === 1) {
+      // Stock covered the order — still alert if this order just emptied it to 0
+      const updated = await tx.inventoryItem.findFirst({
+        where: { id: inventoryId, vendorId },
+        select: { currentStock: true },
+      });
+      const remaining = updated ? Number(updated.currentStock) : 0;
+      if (remaining <= 0) {
+        stockAlerts.push({
+          inventoryId,
+          name: demand.name,
+          unit: demand.unit,
+          required: demand.totalNeeded,
+          availableBefore: demand.totalNeeded,
+          remainingAfter: 0,
+          deficit: 0,
+          status: 'OUT_OF_STOCK',
+        });
+      }
+    } else {
+      // Stock was insufficient or already 0 — clamp to 0, allow order, fire alert every time
       const latest = await tx.inventoryItem.findFirst({
         where: { id: inventoryId, vendorId },
         select: { currentStock: true },
       });
-      const available = latest ? Number(latest.currentStock) : 0;
-      throw Object.assign(
-        new Error(
-          `Insufficient stock for "${demand.name}". Required: ${demand.totalNeeded} ${demand.unit}, Available: ${available} ${demand.unit}.`
-        ),
-        { statusCode: 400 }
-      );
-    }
+      const availableBefore = latest ? Math.max(0, Number(latest.currentStock)) : 0;
 
-    const updatedStock = await tx.inventoryItem.findFirst({
-      where: { id: inventoryId, vendorId },
-      select: { id: true, currentStock: true },
-    });
-
-    if (updatedStock) {
-      const dependentRecipes = await tx.recipeItem.findMany({
-        where: { inventoryItemId: updatedStock.id },
-        select: { menuItemId: true, quantityUsed: true },
+      await tx.inventoryItem.updateMany({
+        where: { id: inventoryId, vendorId },
+        data: { currentStock: 0 },
       });
 
-      const dishIdsToDisable = dependentRecipes
-        .filter((r) => Number(updatedStock.currentStock) < Number(r.quantityUsed))
-        .map((r) => r.menuItemId);
-
-      if (dishIdsToDisable.length > 0) {
-        await tx.menuItem.updateMany({
-          where: { id: { in: dishIdsToDisable }, vendorId },
-          data: { available: false },
-        });
-      }
+      stockAlerts.push({
+        inventoryId,
+        name: demand.name,
+        unit: demand.unit,
+        required: demand.totalNeeded,
+        availableBefore,
+        remainingAfter: 0,
+        deficit: Number(Math.max(0, demand.totalNeeded - availableBefore).toFixed(2)),
+        status: 'INSUFFICIENT',
+      });
     }
   }
+
+  return stockAlerts;
 }
 
 // --- SETTINGS & PROFILE ROUTES ---
@@ -1623,20 +1645,36 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
   }
 });
 
-// Owner-Scoped: Active Kitchen Queue
+// Owner-Scoped: Active Kitchen Queue + Live Out-of-Stock Alerts
 app.get('/api/vendors/:vendorId/kitchen-queue', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
-    const orders = await prisma.order.findMany({
-      where: {
-        vendorId: req.vendorId!,
-        kitchenStatus: { notIn: ['completed', 'cancelled', 'rejected'] },
-      },
-      include: { items: true },
-      orderBy: { createdAt: 'asc' },
-    });
-    return res.json({ orders });
-  } catch {
-    return res.status(500).json({ error: 'Failed to fetch queue' });
+    const [orders, outOfStockItems] = await Promise.all([
+      prisma.order.findMany({
+        where: {
+          vendorId: req.vendorId!,
+          kitchenStatus: { notIn: ['completed', 'cancelled', 'rejected'] },
+        },
+        include: { items: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+      prisma.inventoryItem.findMany({
+        where: {
+          vendorId: req.vendorId!,
+          currentStock: { lte: 0 },
+        },
+        select: {
+          id: true,
+          name: true,
+          unit: true,
+          currentStock: true,
+        },
+        orderBy: { name: 'asc' },
+      }),
+    ]);
+
+    return res.json({ orders, outOfStockItems });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to load kitchen queue' });
   }
 });
 
