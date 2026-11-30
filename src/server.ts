@@ -1645,10 +1645,10 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
   }
 });
 
-// Owner-Scoped: Active Kitchen Queue + Live Out-of-Stock Alerts
+// Owner-Scoped: Active Kitchen Queue + Live Out-of-Stock Alerts (Active Recipes Only)
 app.get('/api/vendors/:vendorId/kitchen-queue', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
-    const [orders, outOfStockItems] = await Promise.all([
+    const [orders, linkedInventory] = await Promise.all([
       prisma.order.findMany({
         where: {
           vendorId: req.vendorId!,
@@ -1660,17 +1660,51 @@ app.get('/api/vendors/:vendorId/kitchen-queue', requireAuth, requireVendorOwner,
       prisma.inventoryItem.findMany({
         where: {
           vendorId: req.vendorId!,
-          currentStock: { lte: 0 },
+          recipeItems: {
+            some: {
+              quantityUsed: { gt: 0 },
+              menuItem: { available: true },
+            },
+          },
         },
         select: {
           id: true,
           name: true,
           unit: true,
           currentStock: true,
+          recipeItems: {
+            where: {
+              quantityUsed: { gt: 0 },
+              menuItem: { available: true },
+            },
+            select: {
+              quantityUsed: true,
+              menuItem: { select: { name: true } },
+            },
+          },
         },
         orderBy: { name: 'asc' },
       }),
     ]);
+
+    const outOfStockItems = linkedInventory
+      .map((item) => {
+        const stock = Math.max(0, Number(item.currentStock));
+        const affectedDishes = item.recipeItems
+          .filter((r) => stock <= 0 || stock < Number(r.quantityUsed))
+          .map((r) => r.menuItem.name);
+
+        if (affectedDishes.length === 0) return null;
+
+        return {
+          id: item.id,
+          name: item.name,
+          unit: item.unit,
+          currentStock: stock,
+          affectedDishes: [...new Set(affectedDishes)],
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
 
     return res.json({ orders, outOfStockItems });
   } catch (error) {
