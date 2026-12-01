@@ -7,6 +7,7 @@ import { Webhook } from 'svix';
 import { ClerkExpressRequireAuth } from '@clerk/clerk-sdk-node';
 import Razorpay from 'razorpay';
 import { encrypt, decrypt } from './utils/encryption';
+import webpush from 'web-push';
 
 interface AuthedRequest extends Request {
   auth?: { userId?: string | null };
@@ -16,6 +17,31 @@ interface AuthedRequest extends Request {
 const prisma = new PrismaClient();
 const app = express();
 const PACKING_FEE_INR = 10;
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY;
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:support@orderustaad.com';
+
+const isWebPushConfigured = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+if (isWebPushConfigured) {
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY!, VAPID_PRIVATE_KEY!);
+}
+
+function sanitizePushSubscription(raw: unknown): Prisma.InputJsonValue | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const sub = raw as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+  if (
+    typeof sub.endpoint !== 'string' ||
+    !sub.endpoint.startsWith('https://') ||
+    typeof sub.keys?.p256dh !== 'string' ||
+    typeof sub.keys?.auth !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    endpoint: sub.endpoint,
+    keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+  };
+}
 
 app.use(compression());
 
@@ -1428,8 +1454,10 @@ app.post('/api/orders', async (req, res) => {
       razorpayOrderId,
       razorpayPaymentId,
       razorpaySignature,
+      pushSubscription,
     } = req.body;
 
+    const validPushSub = sanitizePushSubscription(pushSubscription);
     const dbVendorId = await getDbVendorId(vendorId);
     if (!dbVendorId) return res.status(404).json({ error: 'Vendor not found' });
 
@@ -1543,6 +1571,7 @@ app.post('/api/orders', async (req, res) => {
           kitchenStatus: 'pending',
           razorpayOrderId: verifiedRzpOrderId,
           razorpayPaymentId: verifiedRzpPaymentId,
+          ...(validPushSub ? { pushSubscription: validPushSub } : {}),
           items: {
             create: verifiedItems.map((item) => ({
               name: item.name,
@@ -1722,14 +1751,32 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
   }
 
   try {
-    const updatedOrder = await prisma.$transaction(async (tx) => {
+    type PushJob = {
+      subscription: webpush.PushSubscription;
+      orderId: string;
+      vendorId: string;
+      token: number;
+      storeName: string;
+    };
+
+    const { updatedOrder, pushJob } = await prisma.$transaction(async (tx) => {
+      let pendingPush: PushJob | null = null;
+
       const existingOrder = await tx.order.findFirst({
         where: { id: orderId, vendorId: req.vendorId! },
-        include: { items: true },
+        include: {
+          items: true,
+          vendor: { select: { name: true, storeName: true } },
+        },
       });
       if (!existingOrder) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
 
       const isCancelRequest = status === 'cancelled' || status === 'rejected';
+      const shouldSendReadyPush =
+        (status === 'ready' || status === 'completed') &&
+        existingOrder.kitchenStatus !== 'ready' &&
+        existingOrder.kitchenStatus !== 'completed' &&
+        Boolean(existingOrder.pushSubscription);
 
       if (isCancelRequest) {
         const cancelGate = await tx.order.updateMany({
@@ -1738,7 +1785,7 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
             vendorId: req.vendorId!,
             kitchenStatus: { notIn: ['cancelled', 'rejected'] },
           },
-          data: { kitchenStatus: status, status },
+          data: { kitchenStatus: status, status, pushSubscription: Prisma.DbNull },
         });
 
         if (cancelGate.count === 1) {
@@ -1781,16 +1828,48 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
       } else {
         const result = await tx.order.updateMany({
           where: { id: orderId, vendorId: req.vendorId! },
-          data: { kitchenStatus: status, status },
+          data: {
+            kitchenStatus: status,
+            status,
+            ...(shouldSendReadyPush ? { pushSubscription: Prisma.DbNull } : {}),
+          },
         });
         if (result.count !== 1) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+
+        if (shouldSendReadyPush && existingOrder.pushSubscription) {
+          pendingPush = {
+            subscription: existingOrder.pushSubscription as unknown as webpush.PushSubscription,
+            orderId: existingOrder.id,
+            vendorId: existingOrder.vendorId,
+            token: existingOrder.token,
+            storeName: existingOrder.vendor.name || existingOrder.vendor.storeName || 'the counter',
+          };
+        }
       }
 
-      return tx.order.findFirst({
+      const finalOrder = await tx.order.findFirst({
         where: { id: orderId, vendorId: req.vendorId! },
         include: { items: true },
       });
+
+      return {
+        updatedOrder: finalOrder,
+        pushJob: pendingPush as PushJob | null,
+      };
     });
+
+    if (pushJob && isWebPushConfigured) {
+      const payload = JSON.stringify({
+        title: `Order #${pushJob.token} is ready!`,
+        body: `Please collect your order from ${pushJob.storeName}.`,
+        tag: `order-ready-${pushJob.orderId}`,
+        url: `/?vendor=${encodeURIComponent(pushJob.vendorId)}`,
+      });
+
+      webpush.sendNotification(pushJob.subscription, payload, { TTL: 1800 }).catch((err) => {
+        console.warn(`Web Push failed for order #${pushJob.token}:`, err?.statusCode || err?.message);
+      });
+    }
 
     return res.json(updatedOrder);
   } catch (error: any) {
@@ -1833,6 +1912,30 @@ if (process.env.NODE_ENV !== 'production') {
     return res.status(400).json({ error: 'Invalid mock OTP code. Please use 1234.' });
   });
 }
+
+app.post('/api/orders/:orderId/push-subscription', async (req, res) => {
+  try {
+    const validPushSub = sanitizePushSubscription(req.body?.subscription);
+    if (!validPushSub) {
+      return res.status(400).json({ error: 'Invalid push subscription payload' });
+    }
+
+    const updated = await prisma.order.updateMany({
+      where: {
+        id: paramStr(req.params.orderId),
+        kitchenStatus: { notIn: ['ready', 'completed', 'cancelled', 'rejected'] },
+      },
+      data: { pushSubscription: validPushSub },
+    });
+
+    if (updated.count !== 1) {
+      return res.status(404).json({ error: 'Active order not found' });
+    }
+    return res.json({ success: true });
+  } catch {
+    return res.status(500).json({ error: 'Failed to save push subscription' });
+  }
+});
 
 // --- BRANDING STUDIO ROUTES (Owner-Scoped) ---
 
