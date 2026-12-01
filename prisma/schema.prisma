@@ -121,6 +121,7 @@ model Order {
 
   razorpayOrderId   String? @unique
   razorpayPaymentId String? @unique
+  pushSubscription  Json?
 }
 
 model OrderItem {
