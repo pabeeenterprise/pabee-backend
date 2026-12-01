@@ -7,7 +7,13 @@ import { Webhook } from 'svix';
 import { ClerkExpressRequireAuth } from '@clerk/clerk-sdk-node';
 import Razorpay from 'razorpay';
 import { encrypt, decrypt } from './utils/encryption';
-import webpush from 'web-push';
+import * as webpushModule from 'web-push';
+import type { PushSubscription } from 'web-push';
+
+const webpush =
+  typeof webpushModule.setVapidDetails === 'function'
+    ? webpushModule
+    : (webpushModule as unknown as { default?: typeof webpushModule }).default;
 
 interface AuthedRequest extends Request {
   auth?: { userId?: string | null };
@@ -17,13 +23,19 @@ interface AuthedRequest extends Request {
 const prisma = new PrismaClient();
 const app = express();
 const PACKING_FEE_INR = 10;
-const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY;
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:support@orderustaad.com';
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY?.trim();
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY?.trim();
+const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:support@orderustaad.com').trim();
 
-const isWebPushConfigured = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
-if (isWebPushConfigured) {
-  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY!, VAPID_PRIVATE_KEY!);
+let isWebPushConfigured = false;
+if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY && typeof webpush?.setVapidDetails === 'function') {
+  try {
+    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    isWebPushConfigured = true;
+    console.log('Web Push configured');
+  } catch (err: any) {
+    console.error('Web Push disabled due to invalid VAPID config:', err?.message || err);
+  }
 }
 
 function sanitizePushSubscription(raw: unknown): Prisma.InputJsonValue | null {
@@ -1752,7 +1764,7 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
 
   try {
     type PushJob = {
-      subscription: webpush.PushSubscription;
+      subscription: PushSubscription;
       orderId: string;
       vendorId: string;
       token: number;
@@ -1838,7 +1850,7 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
 
         if (shouldSendReadyPush && existingOrder.pushSubscription) {
           pendingPush = {
-            subscription: existingOrder.pushSubscription as unknown as webpush.PushSubscription,
+            subscription: existingOrder.pushSubscription as unknown as PushSubscription,
             orderId: existingOrder.id,
             vendorId: existingOrder.vendorId,
             token: existingOrder.token,
@@ -1858,7 +1870,7 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
       };
     });
 
-    if (pushJob && isWebPushConfigured) {
+    if (pushJob && isWebPushConfigured && webpush) {
       const payload = JSON.stringify({
         title: `Order #${pushJob.token} is ready!`,
         body: `Please collect your order from ${pushJob.storeName}.`,
