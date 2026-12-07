@@ -546,6 +546,7 @@ app.get('/api/vendor/me', requireAuth, async (req: AuthedRequest, res) => {
         name: true,
         businessType: true,
         address: true,
+        customerLinks: true,
         email: true,
         logoUrl: true,
         dashboardLogoUrl: true,
@@ -582,6 +583,7 @@ app.get('/api/vendors/:vendorId/profile', async (req, res) => {
         buttonRoundness: true,
         showOfferStrip: true,
         offerText: true,
+        customerLinks: true,
       },
     });
 
@@ -595,15 +597,32 @@ app.get('/api/vendors/:vendorId/profile', async (req, res) => {
 // 3. Update Vendor Profile (Owner-Scoped)
 app.patch('/api/vendors/:vendorId/profile', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
-    const { name, businessType, address, useLogoAsHeader, logoUrl, dashboardLogoUrl } = req.body;
+    const { name, businessType, address, customerLinks, useLogoAsHeader, logoUrl, dashboardLogoUrl } = req.body;
+
+    const cleanLinks = Array.isArray(customerLinks)
+      ? customerLinks
+          .map((u: unknown) => (typeof u === 'string' ? u.trim() : ''))
+          .filter((u: string) => /^https?:\/\//i.test(u))
+          .slice(0, 3)
+      : undefined;
+
     const updatedVendor = await prisma.vendor.update({
       where: { id: req.vendorId! },
-      data: { name, businessType, address, useLogoAsHeader, logoUrl, dashboardLogoUrl },
+      data: {
+        name,
+        businessType,
+        address,
+        useLogoAsHeader,
+        logoUrl,
+        dashboardLogoUrl,
+        ...(cleanLinks !== undefined ? { customerLinks: cleanLinks } : {}),
+      },
       select: {
         id: true,
         name: true,
         businessType: true,
         address: true,
+        customerLinks: true,
         useLogoAsHeader: true,
         logoUrl: true,
         dashboardLogoUrl: true,
@@ -1895,12 +1914,66 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
   try {
     const order = await prisma.order.findUnique({
       where: { id: paramStr(req.params.orderId) },
-      select: { id: true, token: true, kitchenStatus: true, status: true },
+      include: {
+        items: true,
+        vendor: { select: { name: true, customerLinks: true } },
+      },
     });
-    if (!order) return res.status(404).json({ error: 'Order not found' });
-    return res.json(order);
-  } catch {
-    return res.status(500).json({ error: 'Failed to fetch status' });
+
+    if (!order) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    const activeQueue = await prisma.order.findMany({
+      where: {
+        vendorId: order.vendorId,
+        kitchenStatus: { in: ['pending', 'received', 'preparing'] },
+      },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, token: true, kitchenStatus: true, createdAt: true },
+    });
+
+    const aheadOrders = activeQueue.filter(
+      (o) => o.id !== order.id && o.createdAt <= order.createdAt
+    );
+
+    const preparingOrder = activeQueue.find((o) => o.kitchenStatus === 'preparing');
+    const nowMakingToken = preparingOrder?.token ?? activeQueue[0]?.token ?? order.token;
+
+    const queueTokens = [
+      ...aheadOrders.slice(0, 2).map((o) => o.token),
+      order.token,
+    ];
+
+    const aheadCount = aheadOrders.length;
+    const etaMinutes =
+      order.kitchenStatus === 'ready' || order.kitchenStatus === 'completed'
+        ? 0
+        : Math.max(3, (aheadCount + 1) * 3);
+
+    return res.json({
+      id: order.id,
+      token: order.token,
+      status: order.kitchenStatus,
+      kitchenStatus: order.kitchenStatus,
+      paymentMode: order.paymentMode,
+      total: order.total,
+      tableId: order.tableId,
+      vendorName: order.vendor?.name || 'OrderUstaad',
+      customerLinks: order.vendor?.customerLinks || [],
+      items: order.items.map((i) => ({
+        name: i.name,
+        qty: i.qty,
+        price: i.price,
+      })),
+      nowMakingToken,
+      queueTokens,
+      aheadCount,
+      etaMinutes,
+    });
+  } catch (err) {
+    console.error('Order status fetch error:', err);
+    return res.status(500).json({ error: 'Failed to load order status' });
   }
 });
 

@@ -19,6 +19,7 @@ model Vendor {
   inventoryItems   InventoryItem[]
   businessType String?    
   address      String?  
+  customerLinks String[] @default([])
 
   tier         Int        @default(1)
   defaultTable String     @default("Counter")
