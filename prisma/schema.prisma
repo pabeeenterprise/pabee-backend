@@ -129,7 +129,6 @@ model Order {
   reminderSentAt       DateTime?
   offerSentAt          DateTime?
   visitedAt            DateTime?
-  pushSubscription     Json?
   checkinParentOrderId String?
   checkinSource        String?   // "rem" | "off"
 }
