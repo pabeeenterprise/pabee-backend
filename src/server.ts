@@ -279,11 +279,13 @@ interface VerifiedCartItem {
 }
 
 async function calculateVerifiedCart(
-  tx: Pick<PrismaClient, 'menuItem' | 'promo'>,
+  tx: Pick<PrismaClient, 'menuItem' | 'promo' | 'vendor' | 'order'>,
   dbVendorId: string,
   rawItems: any[],
   promoCode?: string,
-  packIt = false
+  packIt = false,
+  checkinParentOrderId?: string | null,
+  checkinSource?: string | null
 ) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     throw Object.assign(new Error('Cart cannot be empty'), { statusCode: 400 });
@@ -391,9 +393,63 @@ async function calculateVerifiedCart(
     appliedPromo = { id: promo.id, maxUses: promo.maxUses };
   }
 
+  let checkinOfferDiscount = 0;
+
+  if (
+    checkinSource === 'off' &&
+    typeof checkinParentOrderId === 'string' &&
+    checkinParentOrderId.trim()
+  ) {
+    const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
+    const [vendorRow, parentOrder, priorRedemption] = await Promise.all([
+      tx.vendor.findUnique({
+        where: { id: dbVendorId },
+        select: { checkinConfig: true },
+      }),
+      tx.order.findFirst({
+        where: {
+          id: checkinParentOrderId.trim(),
+          vendorId: dbVendorId,
+          offerSentAt: { gte: twelveHoursAgo },
+        },
+        select: { id: true },
+      }),
+      tx.order.findFirst({
+        where: {
+          vendorId: dbVendorId,
+          checkinParentOrderId: checkinParentOrderId.trim(),
+          checkinSource: 'off',
+        },
+        select: { id: true },
+      }),
+    ]);
+  
+    if (parentOrder && !priorRedemption && vendorRow?.checkinConfig) {
+      const cfg = mergeCheckinConfig(vendorRow.checkinConfig);
+      if (cfg.enabled && cfg.offerItemId) {
+        const offeredLine = verifiedItems.find((i) => i.menuItemId === cfg.offerItemId);
+        if (offeredLine && cfg.offerPrice < offeredLine.price) {
+          // Apply offer price to 1 unit per sent offer
+          checkinOfferDiscount = Math.round(offeredLine.price - cfg.offerPrice);
+        }
+      }
+    }
+  }
+  
   const packingFee = packIt ? PACKING_FEE_INR : 0;
-  const finalTotal = Math.max(0, Math.round(subtotal - discountAmount + packingFee));
-  return { verifiedItems, subtotal, discountAmount, packingFee, finalTotal, appliedPromo };
+  const finalTotal = Math.max(
+    0,
+    Math.round(subtotal - discountAmount - checkinOfferDiscount + packingFee)
+  );
+  return {
+    verifiedItems,
+    subtotal,
+    discountAmount,
+    checkinOfferDiscount,
+    packingFee,
+    finalTotal,
+    appliedPromo,
+  };
 }
 
 const ALLOWED_INVENTORY_UNITS = new Set([
@@ -1011,7 +1067,14 @@ app.get('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, async
 // Public: Create Razorpay Order (DB-computed amount including promo & ₹10 packing fee)
 app.post('/api/checkout/razorpay', async (req, res) => {
   try {
-    const { vendorId, items, promoCode, packIt } = req.body;
+    const {
+      vendorId,
+      items,
+      promoCode,
+      packIt,
+      checkinParentOrderId,
+      checkinSource,
+    } = req.body;
     if (!vendorId || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'vendorId and cart items are required' });
     }
@@ -1024,7 +1087,9 @@ app.post('/api/checkout/razorpay', async (req, res) => {
       dbVendorId,
       items,
       promoCode,
-      Boolean(packIt)
+      Boolean(packIt),
+      checkinParentOrderId,
+      checkinSource
     );
     if (finalTotal <= 0) {
       return res.status(400).json({ error: 'Order total must be greater than ₹0 for Razorpay' });
@@ -1514,7 +1579,15 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
     }
 
     const isParcel = Boolean(packIt);
-    const preCheck = await calculateVerifiedCart(prisma, dbVendorId, items, promoCode, isParcel);
+    const preCheck = await calculateVerifiedCart(
+      prisma,
+      dbVendorId,
+      items,
+      promoCode,
+      isParcel,
+      verifiedParentOrderId,
+      validCheckinSource
+    );
     const paymentConfig = await prisma.paymentData.findUnique({
       where: { vendorId: dbVendorId },
     });
@@ -1576,7 +1649,9 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
         dbVendorId,
         items,
         promoCode,
-        isParcel
+        isParcel,
+        verifiedParentOrderId,
+        validCheckinSource
       );
 
       if (verifiedRzpPaymentId && finalTotal !== preCheck.finalTotal) {
