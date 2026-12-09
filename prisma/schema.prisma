@@ -20,6 +20,7 @@ model Vendor {
   businessType String?    
   address      String?  
   customerLinks String[] @default([])
+  checkinConfig Json?
 
   tier         Int        @default(1)
   defaultTable String     @default("Counter")
@@ -123,6 +124,14 @@ model Order {
   razorpayOrderId   String? @unique
   razorpayPaymentId String? @unique
   pushSubscription  Json?
+
+  servedAt             DateTime?
+  reminderSentAt       DateTime?
+  offerSentAt          DateTime?
+  visitedAt            DateTime?
+  pushSubscription     Json?
+  checkinParentOrderId String?
+  checkinSource        String?   // "rem" | "off"
 }
 
 model OrderItem {
