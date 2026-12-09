@@ -9,6 +9,7 @@ import Razorpay from 'razorpay';
 import { encrypt, decrypt } from './utils/encryption';
 import * as webpushModule from 'web-push';
 import type { PushSubscription } from 'web-push';
+import { createCheckinRouter, mergeCheckinConfig, OFFER_TEMPLATES } from './routes/checkin';
 
 const webpush =
   typeof webpushModule.setVapidDetails === 'function'
@@ -226,6 +227,7 @@ app.post(
 );
 
 app.use(express.json());
+app.use(createCheckinRouter(prisma, [requireAuth, requireVendorOwner]));
 
 // Auto-Seed Default Menu for empty fresh databases
 async function seedDatabase() {
@@ -1474,23 +1476,36 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
 app.post('/api/orders', async (req, res) => {
   try {
     const {
-      vendorId,
-      tableId,
-      customerName,
-      customerPhone,
-      items,
-      paymentMode,
-      promoCode,
-      packIt,
-      razorpayOrderId,
-      razorpayPaymentId,
-      razorpaySignature,
-      pushSubscription,
-    } = req.body;
+  vendorId,
+  tableId,
+  customerName,
+  customerPhone,
+  items,
+  paymentMode,
+  promoCode,
+  packIt,
+  razorpayOrderId,
+  razorpayPaymentId,
+  razorpaySignature,
+  pushSubscription,
+  checkinParentOrderId,
+  checkinSource,
+} = req.body;
 
     const validPushSub = sanitizePushSubscription(pushSubscription);
     const dbVendorId = await getDbVendorId(vendorId);
     if (!dbVendorId) return res.status(404).json({ error: 'Vendor not found' });
+
+    const validCheckinSource =
+  checkinSource === 'rem' || checkinSource === 'off' ? checkinSource : null;
+let verifiedParentOrderId: string | null = null;
+if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
+  const parent = await prisma.order.findFirst({
+    where: { id: checkinParentOrderId.trim(), vendorId: dbVendorId },
+    select: { id: true },
+  });
+  if (parent) verifiedParentOrderId = parent.id;
+}
 
     const normalizedMode = String(paymentMode || 'CASH').trim().toUpperCase();
     const allowedModes = ['CASH', 'UPI', 'RAZORPAY', 'ONLINE', 'CARD'];
@@ -1603,6 +1618,8 @@ app.post('/api/orders', async (req, res) => {
           razorpayOrderId: verifiedRzpOrderId,
           razorpayPaymentId: verifiedRzpPaymentId,
           ...(validPushSub ? { pushSubscription: validPushSub } : {}),
+          ...(verifiedParentOrderId ? { checkinParentOrderId: verifiedParentOrderId } : {}),
+...(verifiedParentOrderId && validCheckinSource ? { checkinSource: validCheckinSource } : {}),
           items: {
             create: verifiedItems.map((item) => ({
               name: item.name,
@@ -1862,7 +1879,7 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
           data: {
             kitchenStatus: status,
             status,
-            ...(shouldSendReadyPush ? { pushSubscription: Prisma.DbNull } : {}),
+            ...(status === 'completed' && !existingOrder.servedAt ? { servedAt: new Date() } : {}),
           },
         });
         if (result.count !== 1) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
@@ -1916,7 +1933,7 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
       where: { id: paramStr(req.params.orderId) },
       include: {
         items: true,
-        vendor: { select: { name: true, customerLinks: true } },
+        vendor: { select: { name: true, customerLinks: true, checkinConfig: true } },
       },
     });
 
@@ -1951,6 +1968,44 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
         ? 0
         : Math.max(3, (aheadCount + 1) * 3);
 
+        let checkinPayload: {
+          reminderMsg?: string;
+          offerTitle?: string;
+          offerBody?: string;
+          offerItemId?: string | null;
+          offerItemName?: string;
+          offerPrice?: number;
+          regularPrice?: number;
+          offerAvailable?: boolean;
+        } | null = null;
+        
+        if (order.reminderSentAt || order.offerSentAt) {
+          const cfg = mergeCheckinConfig(order.vendor?.checkinConfig);
+          let offerItem: { id: string; name: string; price: number; available: boolean } | null = null;
+          if (order.offerSentAt && cfg.offerItemId) {
+            offerItem = await prisma.menuItem.findFirst({
+              where: { id: cfg.offerItemId, vendorId: order.vendorId },
+              select: { id: true, name: true, price: true, available: true },
+            });
+          }
+          checkinPayload = {
+            ...(order.reminderSentAt ? { reminderMsg: cfg.reminderMsg } : {}),
+            ...(order.offerSentAt && offerItem
+              ? {
+                  offerTitle: `Offer for you · ₹${cfg.offerPrice}`,
+                  offerBody: OFFER_TEMPLATES[cfg.offerTemplateIdx]
+                    .replace('{i}', offerItem.name)
+                    .replace('{p}', String(cfg.offerPrice)),
+                  offerItemId: offerItem.id,
+                  offerItemName: offerItem.name,
+                  offerPrice: cfg.offerPrice,
+                  regularPrice: Number(offerItem.price),
+                  offerAvailable: offerItem.available !== false,
+                }
+              : {}),
+          };
+        }    
+
     return res.json({
       id: order.id,
       token: order.token,
@@ -1960,6 +2015,10 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
       total: order.total,
       tableId: order.tableId,
       vendorName: order.vendor?.name || 'OrderUstaad',
+      servedAt: order.servedAt,
+      reminderSentAt: order.reminderSentAt,
+      offerSentAt: order.offerSentAt,
+      checkinPayload,
       customerLinks: order.vendor?.customerLinks || [],
       items: order.items.map((i) => ({
         name: i.name,
