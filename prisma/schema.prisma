@@ -131,6 +131,10 @@ model Order {
   visitedAt            DateTime?
   checkinParentOrderId String?
   checkinSource        String?   // "rem" | "off"
+
+  promoCode            String?
+  discountAmount       Float       @default(0)
+  packingFee           Float       @default(0)
 }
 
 model OrderItem {
