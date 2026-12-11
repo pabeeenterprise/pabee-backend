@@ -180,6 +180,67 @@ export function createCheckinRouter(prisma: any, authMiddlewares: RequestHandler
     async (req: Request, res: Response) => {
       try {
         const vendorId = String((req as any).vendorId || paramStr(req.params.vendorId));
+        const rawDays = Number(req.query.days);
+        if (Number.isFinite(rawDays) && rawDays > 0) {
+          const clampedDays = Math.min(365, Math.max(1, Math.floor(rawDays)));
+          const rangeStart = getIstDayStart(clampedDays - 1);
+
+          const [completedOrders, reorderOrders] = await Promise.all([
+            prisma.order.findMany({
+              where: {
+                vendorId,
+                kitchenStatus: 'completed',
+                OR: [{ servedAt: { gte: rangeStart } }, { createdAt: { gte: rangeStart } }],
+              },
+              select: {
+                id: true,
+                createdAt: true,
+                servedAt: true,
+                total: true,
+                tableId: true,
+                customerPhone: true,
+                pushSubscription: true,
+                reminderSentAt: true,
+                offerSentAt: true,
+                visitedAt: true,
+              },
+              orderBy: { createdAt: 'desc' },
+            }),
+            prisma.order.findMany({
+              where: {
+                vendorId,
+                checkinParentOrderId: { not: null },
+                createdAt: { gte: rangeStart },
+              },
+              select: {
+                total: true,
+                checkinParentOrderId: true,
+              },
+            }),
+          ]);
+
+          const reorderedByParent: Record<string, number> = {};
+          for (const r of reorderOrders) {
+            if (!r.checkinParentOrderId) continue;
+            reorderedByParent[r.checkinParentOrderId] =
+              (reorderedByParent[r.checkinParentOrderId] || 0) + Number(r.total || 0);
+          }
+
+          const orders = completedOrders.map((o: any) => ({
+            id: o.id,
+            servedAt: o.servedAt || o.createdAt,
+            total: Number(o.total || 0),
+            tableId: o.tableId || null,
+            customerPhone: o.customerPhone || '',
+            hasPush: Boolean(o.pushSubscription),
+            reminderSentAt: o.reminderSentAt,
+            offerSentAt: o.offerSentAt,
+            visitedAt: o.visitedAt,
+            reorderedAmount: reorderedByParent[o.id] || 0,
+          }));
+
+          return res.json({ orders });
+        }
         const todayStart = getIstDayStart(0);
         const weekStart = getIstDayStart(6);
 

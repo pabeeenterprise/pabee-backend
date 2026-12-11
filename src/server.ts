@@ -351,7 +351,7 @@ async function calculateVerifiedCart(
 
   const subtotal = verifiedItems.reduce((sum, item) => sum + item.price * item.qty, 0);
   let discountAmount = 0;
-  let appliedPromo: { id: string; maxUses: number | null } | null = null;
+  let appliedPromo: { id: string; code: string; maxUses: number | null } | null = null;
 
   if (promoCode && String(promoCode).trim()) {
     const cleanCode = String(promoCode).trim().toUpperCase();
@@ -390,7 +390,7 @@ async function calculateVerifiedCart(
     }
 
     discountAmount = Math.round(discountAmount);
-    appliedPromo = { id: promo.id, maxUses: promo.maxUses };
+    appliedPromo = { id: promo.id, code: promo.code, maxUses: promo.maxUses };
   }
 
   let checkinOfferDiscount = 0;
@@ -736,6 +736,28 @@ app.post('/api/vendors/:vendorId/pin/verify', requireAuth, requireVendorOwner, a
 });
 
 // --- INVENTORY & DAILY EXPENSES ---
+
+app.get('/api/vendors/:vendorId/expenses', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const requestedDays = Number(req.query.days);
+    const days =
+      Number.isFinite(requestedDays) && requestedDays > 0
+        ? Math.min(Math.floor(requestedDays), 365)
+        : 30;
+    const since = new Date(Date.now() - (days + 1) * 86400000);
+
+    const expenses = await prisma.dailyExpense.findMany({
+      where: {
+        vendorId: req.vendorId!,
+        date: { gte: since },
+      },
+      orderBy: { date: 'desc' },
+    });
+    return res.json({ expenses });
+  } catch {
+    return res.status(500).json({ error: 'Failed to fetch expenses' });
+  }
+});
 
 app.post('/api/vendors/:vendorId/expenses', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
@@ -1169,6 +1191,11 @@ app.get('/api/vendors/:vendorId/menu-editor', requireAuth, requireVendorOwner, a
   try {
     const items = await prisma.menuItem.findMany({
       where: { vendorId: req.vendorId! },
+      include: {
+        recipes: {
+          select: { inventoryItemId: true, quantityUsed: true },
+        },
+      },
       orderBy: { category: 'asc' },
     });
     return res.json({ items });
@@ -1501,7 +1528,7 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
     const requestedDays = Number(req.query.days);
     const days =
       Number.isFinite(requestedDays) && requestedDays > 0
-        ? Math.min(Math.floor(requestedDays), 90)
+        ? Math.min(Math.floor(requestedDays), 365)
         : 30;
 
     const since = new Date(Date.now() - (days + 1) * 86400000);
@@ -1509,7 +1536,7 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
     const orders = await prisma.order.findMany({
       where: {
         vendorId: req.vendorId!,
-        kitchenStatus: 'completed',
+        kitchenStatus: { in: ['completed', 'cancelled', 'rejected'] },
         createdAt: { gte: since },
       },
       select: {
@@ -1521,6 +1548,9 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
         customerName: true,
         customerPhone: true,
         tableId: true,
+        promoCode: true,
+        discountAmount: true,
+        packingFee: true,
         createdAt: true,
         items: {
           select: { name: true, qty: true, price: true },
@@ -1644,7 +1674,14 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
     }
 
     const newOrder = await prisma.$transaction(async (tx) => {
-      const { verifiedItems, finalTotal, appliedPromo } = await calculateVerifiedCart(
+      const {
+        verifiedItems,
+        finalTotal,
+        appliedPromo,
+        discountAmount,
+        checkinOfferDiscount,
+        packingFee,
+      } = await calculateVerifiedCart(
         tx,
         dbVendorId,
         items,
@@ -1692,6 +1729,9 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
           kitchenStatus: 'pending',
           razorpayOrderId: verifiedRzpOrderId,
           razorpayPaymentId: verifiedRzpPaymentId,
+          promoCode: appliedPromo?.code ?? null,
+          discountAmount: discountAmount + checkinOfferDiscount,
+          packingFee,
           ...(validPushSub ? { pushSubscription: validPushSub } : {}),
           ...(verifiedParentOrderId ? { checkinParentOrderId: verifiedParentOrderId } : {}),
 ...(verifiedParentOrderId && validCheckinSource ? { checkinSource: validCheckinSource } : {}),
@@ -1770,6 +1810,8 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
           paymentMode: normalizedMode,
           tableId: String(tableId || (isParcel ? 'Parcel' : 'Counter')).slice(0, 40),
           total: finalTotal,
+          discountAmount: safeDiscount,
+          packingFee,
           kitchenStatus: 'pending',
           items: {
             create: verifiedItems.map((item) => ({
