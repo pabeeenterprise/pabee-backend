@@ -114,6 +114,7 @@ model Order {
   kitchenStatus String      @default("pending")
   total         Float
   paymentMode   String
+  paymentStatus        String      @default("PENDING")
   customerPhone String?
   createdAt     DateTime    @default(now())
   

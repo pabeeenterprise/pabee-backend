@@ -1544,6 +1544,7 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
         token: true,
         total: true,
         paymentMode: true,
+        paymentStatus: true,
         kitchenStatus: true,
         customerName: true,
         customerPhone: true,
@@ -1724,6 +1725,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
           customerName: String(customerName || 'Counter Order').slice(0, 120),
           customerPhone: String(customerPhone || '0000000000').slice(0, 20),
           paymentMode: normalizedMode,
+          paymentStatus: verifiedRzpPaymentId ? 'PAID' : 'PENDING',
           tableId: String(tableId || 'Counter').slice(0, 40),
           total: finalTotal,
           kitchenStatus: 'pending',
@@ -1734,7 +1736,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
           packingFee,
           ...(validPushSub ? { pushSubscription: validPushSub } : {}),
           ...(verifiedParentOrderId ? { checkinParentOrderId: verifiedParentOrderId } : {}),
-...(verifiedParentOrderId && validCheckinSource ? { checkinSource: validCheckinSource } : {}),
+          ...(verifiedParentOrderId && validCheckinSource ? { checkinSource: validCheckinSource } : {}),
           items: {
             create: verifiedItems.map((item) => ({
               name: item.name,
@@ -1752,6 +1754,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
       id: newOrder.id,
       tokenNumber: newOrder.token.toString(),
       total: newOrder.total,
+      paymentStatus: newOrder.paymentStatus,
     });
   } catch (error: any) {
     if (error?.code === 'P2002') {
@@ -1813,6 +1816,7 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
           discountAmount: safeDiscount,
           packingFee,
           kitchenStatus: 'pending',
+          paymentStatus: 'PAID',
           items: {
             create: verifiedItems.map((item) => ({
               name: item.name,
@@ -2043,6 +2047,26 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
   }
 });
 
+app.patch('/api/orders/:orderId/payment-status', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const orderId = paramStr(req.params.orderId);
+    const paymentStatus = String(req.body.paymentStatus || '').trim().toUpperCase();
+    if (!['PENDING', 'PAID', 'FAILED'].includes(paymentStatus)) {
+      return res.status(400).json({ error: 'Invalid payment status' });
+    }
+
+    const updated = await prisma.order.updateMany({
+      where: { id: orderId, vendorId: req.vendorId! },
+      data: { paymentStatus },
+    });
+    if (updated.count !== 1) return res.status(404).json({ error: 'Order not found' });
+
+    return res.json({ success: true, id: orderId, paymentStatus });
+  } catch {
+    return res.status(500).json({ error: 'Failed to update payment status' });
+  }
+});
+
 // Public: Single Order Status (Customer Live Tracker)
 app.get('/api/orders/:orderId/status', async (req, res) => {
   try {
@@ -2123,12 +2147,29 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
           };
         }    
 
-    return res.json({
-      id: order.id,
-      token: order.token,
-      status: order.kitchenStatus,
-      kitchenStatus: order.kitchenStatus,
-      paymentMode: order.paymentMode,
+    
+        let pendingUpi: { upiId?: string; qrImagePath?: string } | null = null;
+        if (order.paymentMode === 'UPI' && order.paymentStatus !== 'PAID') {
+          const payCfg = await prisma.paymentData.findUnique({
+            where: { vendorId: order.vendorId },
+            select: { isActive: true, paymentType: true, upiId: true, qrImagePath: true },
+          });
+          if (payCfg?.isActive && payCfg.paymentType === 'UPI') {
+            pendingUpi = {
+              upiId: safeDecrypt(payCfg.upiId) || undefined,
+              qrImagePath: payCfg.qrImagePath || undefined,
+            };
+          }
+        }
+    
+        return res.json({
+          id: order.id,
+          token: order.token,
+          status: order.kitchenStatus,
+          kitchenStatus: order.kitchenStatus,
+          paymentMode: order.paymentMode,
+          paymentStatus: order.paymentStatus,
+          pendingUpi,
       total: order.total,
       tableId: order.tableId,
       vendorName: order.vendor?.name || 'OrderUstaad',
@@ -2152,7 +2193,6 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
     return res.status(500).json({ error: 'Failed to load order status' });
   }
 });
-
 // Dev-only Mock OTP (Disabled automatically in production)
 if (process.env.NODE_ENV !== 'production') {
   app.post('/api/otp/send', (req, res) => {
