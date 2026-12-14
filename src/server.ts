@@ -363,9 +363,13 @@ async function calculateVerifiedCart(
       throw Object.assign(new Error('Invalid or inactive promo code.'), { statusCode: 400 });
     }
     if (subtotal < promo.minOrderValue) {
-      throw Object.assign(new Error(`Cart must be at least ₹${promo.minOrderValue}.`), { statusCode: 400 });
+      const shortfall = Math.ceil(promo.minOrderValue - subtotal);
+      throw Object.assign(
+        new Error(`Add ₹${shortfall} more to use ${promo.code} (min ₹${promo.minOrderValue}).`),
+        { statusCode: 400 }
+      );
     }
-    if (promo.expiresAt && new Date() > promo.expiresAt) {
+    if (promo.expiresAt && getIstDateKey(new Date()) > getIstDateKey(promo.expiresAt)) {
       throw Object.assign(new Error('This promo code has expired.'), { statusCode: 400 });
     }
     if (promo.maxUses !== null && promo.currentUses >= promo.maxUses) {
@@ -732,6 +736,41 @@ app.post('/api/vendors/:vendorId/pin/verify', requireAuth, requireVendorOwner, a
     return res.json({ success: true });
   } catch {
     return res.status(500).json({ error: 'Failed to verify PIN' });
+  }
+});
+
+app.get('/api/vendors/:vendorId/float', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const todayKey = getIstDateKey();
+    const vendor = await prisma.vendor.findUnique({
+      where: { id: req.vendorId! },
+      select: { cashFloat: true, cashFloatDate: true },
+    });
+    if (!vendor) return res.status(404).json({ error: 'Vendor not found' });
+
+    const amount = vendor.cashFloatDate === todayKey ? Number(vendor.cashFloat || 0) : 0;
+    return res.json({ amount, dateKey: todayKey });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load cash float' });
+  }
+});
+
+app.put('/api/vendors/:vendorId/float', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const amount = Number(req.body.amount);
+    if (!Number.isFinite(amount) || amount < 0 || amount > 1000000) {
+      return res.status(400).json({ error: 'Cash float must be a valid non-negative amount' });
+    }
+    const todayKey = getIstDateKey();
+    const rounded = Math.round(amount);
+
+    await prisma.vendor.update({
+      where: { id: req.vendorId! },
+      data: { cashFloat: rounded, cashFloatDate: todayKey },
+    });
+    return res.json({ success: true, amount: rounded, dateKey: todayKey });
+  } catch {
+    return res.status(500).json({ error: 'Failed to save cash float' });
   }
 });
 
@@ -1357,16 +1396,41 @@ app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async
     const cleanCode = String(code || '').trim().toUpperCase();
     if (!cleanCode) return res.status(400).json({ error: 'Promo code is required' });
 
+    const numValue = Number(value);
+    const numMinOrder = Number(minOrderValue || 0);
+    const isPct = type === 'PERCENTAGE' || type === 'Percentage discount (%)';
+
+    if (!Number.isFinite(numValue) || numValue <= 0) {
+      return res.status(400).json({ error: 'Discount value must be greater than 0' });
+    }
+    if (isPct && (numValue < 1 || numValue > 100)) {
+      return res.status(400).json({ error: 'Percentage discount must be between 1 and 100' });
+    }
+    if (!Number.isFinite(numMinOrder) || numMinOrder < 0) {
+      return res.status(400).json({ error: 'Minimum order value must be 0 or more' });
+    }
+
+    let parsedExpiry: Date | null = null;
+    if (expiresAt) {
+      const rawExp = String(expiresAt).trim();
+      parsedExpiry = /^\d{4}-\d{2}-\d{2}$/.test(rawExp)
+        ? new Date(`${rawExp}T23:59:59.999+05:30`)
+        : new Date(rawExp);
+      if (Number.isNaN(parsedExpiry.getTime())) {
+        return res.status(400).json({ error: 'Invalid expiry date' });
+      }
+    }
+
     const savedPromo = await prisma.promo.upsert({
       where: {
         vendorId_code: { vendorId: req.vendorId!, code: cleanCode },
       },
       update: {
         type,
-        value: Number(value),
-        minOrderValue: Number(minOrderValue || 0),
+        value: numValue,
+        minOrderValue: numMinOrder,
         maxUses: maxUses ? Number(maxUses) : null,
-        expiresAt: expiresAt ? new Date(expiresAt) : null,
+        expiresAt: parsedExpiry,
         isActive: true,
         applyTo: applyTo || 'ALL',
       },
@@ -1374,10 +1438,10 @@ app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async
         vendorId: req.vendorId!,
         code: cleanCode,
         type,
-        value: Number(value),
-        minOrderValue: Number(minOrderValue || 0),
+        value: numValue,
+        minOrderValue: numMinOrder,
         maxUses: maxUses ? Number(maxUses) : null,
-        expiresAt: expiresAt ? new Date(expiresAt) : null,
+        expiresAt: parsedExpiry,
         isActive: true,
         applyTo: applyTo || 'ALL',
       },
