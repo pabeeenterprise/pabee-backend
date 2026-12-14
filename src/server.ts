@@ -748,8 +748,8 @@ app.get('/api/vendors/:vendorId/float', requireAuth, requireVendorOwner, async (
     });
     if (!vendor) return res.status(404).json({ error: 'Vendor not found' });
 
-    const amount = vendor.cashFloatDate === todayKey ? Number(vendor.cashFloat || 0) : 0;
-    return res.json({ amount, dateKey: todayKey });
+    const amount = Number(vendor.cashFloat || 0);
+    return res.json({ amount, dateKey: vendor.cashFloatDate || todayKey });
   } catch {
     return res.status(500).json({ error: 'Failed to load cash float' });
   }
