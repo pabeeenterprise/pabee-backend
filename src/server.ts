@@ -11,7 +11,7 @@ import * as webpushModule from 'web-push';
 import type { PushSubscription } from 'web-push';
 import { createCheckinRouter, mergeCheckinConfig, OFFER_TEMPLATES } from './routes/checkin';
 
-const webpush =
+const webpush = 
   typeof webpushModule.setVapidDetails === 'function'
     ? webpushModule
     : (webpushModule as unknown as { default?: typeof webpushModule }).default;

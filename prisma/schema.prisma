@@ -37,6 +37,8 @@ model Vendor {
   useLogoAsHeader Boolean  @default(false) // Toggle: false = text, true = image
   showOfferStrip Boolean @default(false)
   offerText      String?
+  cashFloat        Float      @default(0)
+  cashFloatDate    String?
 
   // --- RELATIONS ---
   menuItems    MenuItem[]
