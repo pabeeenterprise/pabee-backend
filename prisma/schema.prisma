@@ -59,6 +59,10 @@ model PaymentData {
   id                String      @id @default(uuid())
   vendorId          String      @unique
   vendor            Vendor      @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  razorpayWebhookSecret  String?
+  razorpayAccessToken    String?
+  razorpayRefreshToken   String?
+  razorpayTokenExpiresAt DateTime?
 
   paymentType       PaymentType @default(UPI)
 
@@ -119,6 +123,9 @@ model Order {
   paymentStatus        String      @default("PENDING")
   customerPhone String?
   createdAt     DateTime    @default(now())
+  paymentExpiresAt       DateTime?
+  gatewayFeePaise        Int         @default(0)
+  gatewayTaxPaise        Int         @default(0)
   
   items         OrderItem[]
   @@index([vendorId, kitchenStatus, createdAt])
@@ -148,6 +155,7 @@ model OrderItem {
   qty       Int
   price     Float
   @@index([orderId])
+  menuItemId             String?
 }
 
 // --- NEW PROMO TABLE ---
@@ -210,4 +218,10 @@ model RecipeItem {
 
   @@unique([menuItemId, inventoryItemId])
   @@index([inventoryItemId])
+}
+
+model WebhookEvent {
+  id          String   @id
+  eventType   String
+  processedAt DateTime @default(now())
 }
