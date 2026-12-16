@@ -10,6 +10,11 @@ import { encrypt, decrypt } from './utils/encryption';
 import * as webpushModule from 'web-push';
 import type { PushSubscription } from 'web-push';
 import { createCheckinRouter, mergeCheckinConfig, OFFER_TEMPLATES } from './routes/checkin';
+import { getVendorRazorpayContext } from './utils/razorpayClient';
+import {
+  createRazorpayReconciler,
+  verifyRazorpayWebhookSignature,
+} from './utils/razorpayReconcile';
 
 const webpush = 
   typeof webpushModule.setVapidDetails === 'function'
@@ -223,6 +228,70 @@ app.post(
     }
 
     return res.status(200).json({ success: true });
+  }
+);
+
+// Razorpay Webhook (MUST stay before express.json() for raw HMAC-SHA256 verification)
+app.post(
+  '/api/webhooks/razorpay/:vendorId',
+  express.raw({ type: 'application/json' }),
+  async (req, res) => {
+    try {
+      const dbVendorId = await getDbVendorId(req.params.vendorId);
+      if (!dbVendorId) return res.status(404).json({ error: 'Vendor not found' });
+
+      const ctx = await getVendorRazorpayContext(prisma, dbVendorId);
+      if (!ctx?.webhookSecret) {
+        return res.status(400).json({ error: 'Webhook secret not configured for this vendor' });
+      }
+
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body || ''), 'utf8');
+      const signature = req.header('x-razorpay-signature');
+      if (!verifyRazorpayWebhookSignature(rawBody, signature, ctx.webhookSecret)) {
+        return res.status(400).json({ error: 'Invalid Razorpay webhook signature' });
+      }
+
+      const eventId = req.header('x-razorpay-event-id');
+      const payload = JSON.parse(rawBody.toString('utf8'));
+      const eventType = String(payload?.event || '');
+
+      if (eventId) {
+        try {
+          await prisma.webhookEvent.create({ data: { id: eventId, eventType } });
+        } catch (err: any) {
+          if (err?.code === 'P2002') {
+            return res.status(200).json({ received: true, duplicate: true });
+          }
+          throw err;
+        }
+      }
+
+      const paymentEntity = payload?.payload?.payment?.entity;
+      const orderEntity = payload?.payload?.order?.entity;
+      const rzpOrderId = paymentEntity?.order_id || orderEntity?.id;
+
+      if (rzpOrderId) {
+        const dbOrder = await prisma.order.findFirst({
+          where: { vendorId: dbVendorId, razorpayOrderId: String(rzpOrderId) },
+          select: { id: true },
+        });
+
+        if (dbOrder) {
+          if (eventType === 'payment.captured' && paymentEntity) {
+            await razorpayReconciler.confirmRazorpayPayment(dbOrder.id, paymentEntity);
+          } else if (eventType === 'order.paid' && paymentEntity) {
+            await razorpayReconciler.confirmRazorpayPayment(dbOrder.id, paymentEntity);
+          } else if (eventType === 'payment.failed') {
+            await razorpayReconciler.markPaymentFailed(dbOrder.id);
+          }
+        }
+      }
+
+      return res.status(200).json({ received: true });
+    } catch (err: any) {
+      console.error('Razorpay webhook error:', err?.message || err);
+      return res.status(500).json({ error: 'Webhook processing failed' });
+    }
   }
 );
 
@@ -517,8 +586,8 @@ async function deductInventoryAndAuto86(
           name: recipe.inventoryItem.name,
           unit: recipe.inventoryItem.unit,
           totalNeeded: qtyUsed,
-        });
-      }
+        }); 
+      } 
     }
   }
 
@@ -585,6 +654,16 @@ async function deductInventoryAndAuto86(
 
   return stockAlerts;
 }
+
+
+const razorpayReconciler = createRazorpayReconciler(prisma, {
+  allocateDailyToken,
+  deductInventoryAndAuto86,
+});
+
+setInterval(() => {
+  razorpayReconciler.sweepExpiredRazorpayOrders();
+}, 5 * 60 * 1000);
 
 // --- SETTINGS & PROFILE ROUTES ---
 
@@ -1074,9 +1153,20 @@ app.post('/api/vendors/:vendorId/inventory/:itemId/restock', requireAuth, requir
 
 app.post('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
-    const { paymentType, upiId, qrImagePath, razorpayKeyId, razorpayKeySecret, isActive } = req.body;
+    const {
+      paymentType,
+      upiId,
+      qrImagePath,
+      razorpayKeyId,
+      razorpayKeySecret,
+      razorpayWebhookSecret,
+      isActive,
+    } = req.body;
     const trimmedSecret = typeof razorpayKeySecret === 'string' ? razorpayKeySecret.trim() : '';
     const secureSecret = trimmedSecret ? encrypt(trimmedSecret) : undefined;
+    const trimmedWebhookSecret =
+      typeof razorpayWebhookSecret === 'string' ? razorpayWebhookSecret.trim() : '';
+    const secureWebhookSecret = trimmedWebhookSecret ? encrypt(trimmedWebhookSecret) : undefined;
     const secureUpi = upiId ? encrypt(String(upiId).trim()) : '';
 
     await prisma.paymentData.upsert({
@@ -1087,6 +1177,7 @@ app.post('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, asyn
         qrImagePath,
         razorpayKeyId,
         ...(secureSecret ? { razorpayKeySecret: secureSecret } : {}),
+        ...(secureWebhookSecret ? { razorpayWebhookSecret: secureWebhookSecret } : {}),
         isActive,
       },
       create: {
@@ -1096,6 +1187,7 @@ app.post('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, asyn
         qrImagePath: qrImagePath || '',
         razorpayKeyId: razorpayKeyId || '',
         razorpayKeySecret: secureSecret || '',
+        razorpayWebhookSecret: secureWebhookSecret || '',
         isActive: isActive ?? true,
       },
     });
@@ -1119,6 +1211,7 @@ app.get('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, async
       razorpayKeyId: paymentData.razorpayKeyId,
       hasRazorpaySecret: Boolean(paymentData.razorpayKeySecret),
       isActive: paymentData.isActive,
+      hasRazorpayWebhookSecret: Boolean(paymentData.razorpayWebhookSecret),
     });
   } catch {
     return res.status(500).json({ error: 'Failed to fetch payment data' });
@@ -1178,6 +1271,172 @@ app.post('/api/checkout/razorpay', async (req, res) => {
   } catch (error: any) {
     if (error.statusCode === 400) return res.status(400).json({ error: error.message });
     return res.status(500).json({ error: 'Failed to create Razorpay order' });
+  }
+});
+
+// Public: Phase B1 — Create PENDING Order + Razorpay Order BEFORE opening checkout modal
+app.post('/api/checkout/razorpay/init', async (req, res) => {
+  try {
+    const {
+      vendorId,
+      tableId,
+      customerName,
+      customerPhone,
+      items,
+      promoCode,
+      packIt,
+      pushSubscription,
+      checkinParentOrderId,
+      checkinSource,
+    } = req.body;
+
+    if (!vendorId || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'vendorId and cart items are required' });
+    }
+
+    const dbVendorId = await getDbVendorId(vendorId);
+    if (!dbVendorId) return res.status(404).json({ error: 'Vendor not found' });
+
+    const ctx = await getVendorRazorpayContext(prisma, dbVendorId);
+    if (!ctx) {
+      return res.status(400).json({ error: 'Restaurant has not configured Razorpay correctly.' });
+    }
+
+    const validPushSub = sanitizePushSubscription(pushSubscription);
+    const validCheckinSource =
+      checkinSource === 'rem' || checkinSource === 'off' ? checkinSource : null;
+    let verifiedParentOrderId: string | null = null;
+    if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
+      const parent = await prisma.order.findFirst({
+        where: { id: checkinParentOrderId.trim(), vendorId: dbVendorId },
+        select: { id: true },
+      });
+      if (parent) verifiedParentOrderId = parent.id;
+    }
+
+    const isParcel = Boolean(packIt);
+    const verified = await calculateVerifiedCart(
+      prisma,
+      dbVendorId,
+      items,
+      promoCode,
+      isParcel,
+      verifiedParentOrderId,
+      validCheckinSource
+    );
+
+    if (verified.finalTotal <= 0) {
+      return res.status(400).json({ error: 'Order total must be greater than ₹0 for Razorpay' });
+    }
+
+    const rzpOrder = await ctx.client.orders.create({
+      amount: Math.round(verified.finalTotal * 100),
+      currency: 'INR',
+      receipt: `rcpt_${dbVendorId.slice(0, 8)}_${Date.now()}`,
+      partial_payment: false,
+    });
+
+    const draftOrder = await prisma.order.create({
+      data: {
+        vendorId: dbVendorId,
+        token: 0, // Assigned atomically only after payment is captured
+        customerName: String(customerName || 'Online Order').slice(0, 120),
+        customerPhone: String(customerPhone || '0000000000').slice(0, 20),
+        paymentMode: 'RAZORPAY',
+        paymentStatus: 'PENDING',
+        status: 'awaiting_payment',
+        kitchenStatus: 'awaiting_payment',
+        tableId: String(tableId || 'Counter').slice(0, 40),
+        total: verified.finalTotal,
+        razorpayOrderId: rzpOrder.id,
+        paymentExpiresAt: new Date(Date.now() + 15 * 60 * 1000),
+        promoCode: verified.appliedPromo?.code ?? null,
+        discountAmount: verified.discountAmount + verified.checkinOfferDiscount,
+        packingFee: verified.packingFee,
+        ...(validPushSub ? { pushSubscription: validPushSub } : {}),
+        ...(verifiedParentOrderId ? { checkinParentOrderId: verifiedParentOrderId } : {}),
+        ...(verifiedParentOrderId && validCheckinSource
+          ? { checkinSource: validCheckinSource }
+          : {}),
+        items: {
+          create: verified.verifiedItems.map((item) => ({
+            menuItemId: item.menuItemId,
+            name: item.name,
+            qty: item.qty,
+            price: item.price,
+          })),
+        },
+      },
+    });
+
+    return res.status(201).json({
+      orderId: draftOrder.id,
+      razorpayOrderId: rzpOrder.id,
+      amount: rzpOrder.amount,
+      currency: rzpOrder.currency || 'INR',
+      keyId: ctx.keyId,
+      verifiedTotal: verified.finalTotal,
+    });
+  } catch (error: any) {
+    if (error?.statusCode === 400) return res.status(400).json({ error: error.message });
+    console.error('Razorpay init error:', error?.message || error);
+    return res.status(500).json({ error: 'Failed to initialize Razorpay payment' });
+  }
+});
+
+// Public: Phase B1 — Fast-path verification after Razorpay browser callback
+app.post('/api/orders/:orderId/verify-razorpay', async (req, res) => {
+  try {
+    const orderId = paramStr(req.params.orderId);
+    const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      return res.status(400).json({ error: 'Missing Razorpay verification fields' });
+    }
+
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      select: { id: true, vendorId: true, razorpayOrderId: true, paymentStatus: true, token: true, total: true },
+    });
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.paymentStatus === 'PAID') {
+      return res.json({
+        id: order.id,
+        tokenNumber: String(order.token),
+        total: order.total,
+        paymentStatus: 'PAID',
+      });
+    }
+    if (order.razorpayOrderId !== String(razorpayOrderId)) {
+      return res.status(400).json({ error: 'Razorpay order mismatch' });
+    }
+
+    const ctx = await getVendorRazorpayContext(prisma, order.vendorId);
+    if (!ctx) return res.status(400).json({ error: 'Vendor Razorpay credentials not configured' });
+
+    const expectedSig = crypto
+      .createHmac('sha256', ctx.keySecret)
+      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+      .digest('hex');
+
+    const sigBuf = Buffer.from(String(razorpaySignature), 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(400).json({ error: 'Invalid Razorpay payment signature' });
+    }
+
+    const payment: any = await ctx.client.payments.fetch(String(razorpayPaymentId));
+    const { order: confirmed } = await razorpayReconciler.confirmRazorpayPayment(order.id, payment);
+
+    return res.json({
+      id: confirmed.id,
+      tokenNumber: String(confirmed.token),
+      total: confirmed.total,
+      paymentStatus: confirmed.paymentStatus,
+    });
+  } catch (error: any) {
+    if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message });
+    console.error('Razorpay verify error:', error?.message || error);
+    return res.status(500).json({ error: 'Failed to verify Razorpay payment' });
   }
 });
 
@@ -1914,7 +2173,7 @@ app.get('/api/vendors/:vendorId/kitchen-queue', requireAuth, requireVendorOwner,
       prisma.order.findMany({
         where: {
           vendorId: req.vendorId!,
-          kitchenStatus: { notIn: ['completed', 'cancelled', 'rejected'] },
+          kitchenStatus: { notIn: ['awaiting_payment', 'completed', 'cancelled', 'rejected', 'expired'] },
         },
         include: { items: true },
         orderBy: { createdAt: 'asc' },
@@ -2134,8 +2393,10 @@ app.patch('/api/orders/:orderId/payment-status', requireAuth, requireVendorOwner
 // Public: Single Order Status (Customer Live Tracker)
 app.get('/api/orders/:orderId/status', async (req, res) => {
   try {
+    const orderId = paramStr(req.params.orderId);
+    await razorpayReconciler.reconcilePendingRazorpayOrder(orderId, false);
     const order = await prisma.order.findUnique({
-      where: { id: paramStr(req.params.orderId) },
+      where: { id: orderId },
       include: {
         items: true,
         vendor: { select: { name: true, customerLinks: true, checkinConfig: true } },
