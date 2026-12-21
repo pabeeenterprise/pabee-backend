@@ -41,6 +41,7 @@ export function createRazorpayReconciler(
   prisma: PrismaClient,
   deps: {
     allocateDailyToken: (tx: Prisma.TransactionClient, vendorId: string) => Promise<number>;
+    allocateFyBillNo: (tx: Prisma.TransactionClient, vendorId: string) => Promise<string>;
     deductInventoryAndAuto86: (
       tx: Prisma.TransactionClient,
       vendorId: string,
@@ -103,11 +104,12 @@ export function createRazorpayReconciler(
       }
 
       const nextToken = await deps.allocateDailyToken(tx, existing.vendorId);
-      const updatedOrder = await tx.order.update({
-        where: { id: orderId },
-        data: { token: nextToken },
-        include: { items: true },
-      });
+   const nextBillNo = existing.billNo || (await deps.allocateFyBillNo(tx, existing.vendorId));
+   const updatedOrder = await tx.order.update({
+     where: { id: orderId },
+     data: { token: nextToken, billNo: nextBillNo },
+     include: { items: true },
+   });
 
       // Best-effort promo counter increment (never fail an already-captured payment)
       if (existing.promoCode) {

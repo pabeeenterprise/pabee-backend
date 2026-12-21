@@ -15,6 +15,14 @@ import {
   createRazorpayReconciler,
   verifyRazorpayWebhookSignature,
 } from './utils/razorpayReconcile';
+import {
+  allocateFyBillNo,
+  checkPinRateLimit,
+  clearPinFailures,
+  isWeakPin,
+  logVendorAction,
+  recordPinFailure,
+} from './utils/wave1Helpers';
 
 const webpush = 
   typeof webpushModule.setVapidDetails === 'function'
@@ -168,7 +176,7 @@ app.use(
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Id', 'X-Staff-Id', 'Idempotency-Key'],
   })
 );
 
@@ -354,7 +362,8 @@ async function calculateVerifiedCart(
   promoCode?: string,
   packIt = false,
   checkinParentOrderId?: string | null,
-  checkinSource?: string | null
+  checkinSource?: string | null,
+  autoApplyPublicPromo = false
 ) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     throw Object.assign(new Error('Cart cannot be empty'), { statusCode: 400 });
@@ -422,6 +431,27 @@ async function calculateVerifiedCart(
   let discountAmount = 0;
   let appliedPromo: { id: string; code: string; maxUses: number | null } | null = null;
 
+  const computePromoDiscount = (promo: {
+    type: string;
+    value: number;
+    applyTo: string;
+  }): number => {
+    let eligibleTotal = subtotal;
+    if (promo.applyTo !== 'ALL') {
+      eligibleTotal = verifiedItems
+        .filter((item) => item.category === promo.applyTo || item.name === promo.applyTo)
+        .reduce((sum, item) => sum + item.price * item.qty, 0);
+      if (eligibleTotal === 0) return 0;
+    }
+    if (promo.type === 'FLAT') return Math.round(Math.min(promo.value, eligibleTotal));
+    if (promo.type === 'PERCENTAGE' || promo.type === 'Percentage discount (%)') {
+      return Math.round((eligibleTotal * promo.value) / 100);
+    }
+    return 0;
+  };
+
+  const todayIst = getIstDateKey(new Date());
+
   if (promoCode && String(promoCode).trim()) {
     const cleanCode = String(promoCode).trim().toUpperCase();
     const promo = await tx.promo.findFirst({
@@ -438,32 +468,40 @@ async function calculateVerifiedCart(
         { statusCode: 400 }
       );
     }
-    if (promo.expiresAt && getIstDateKey(new Date()) > getIstDateKey(promo.expiresAt)) {
+    if (promo.expiresAt && todayIst > getIstDateKey(promo.expiresAt)) {
       throw Object.assign(new Error('This promo code has expired.'), { statusCode: 400 });
     }
     if (promo.maxUses !== null && promo.currentUses >= promo.maxUses) {
       throw Object.assign(new Error('Usage limit reached.'), { statusCode: 400 });
     }
 
-    let eligibleTotal = subtotal;
-    if (promo.applyTo !== 'ALL') {
-      eligibleTotal = verifiedItems
-        .filter((item) => item.category === promo.applyTo || item.name === promo.applyTo)
-        .reduce((sum, item) => sum + item.price * item.qty, 0);
-
-      if (eligibleTotal === 0) {
-        throw Object.assign(new Error(`This code only applies to ${promo.applyTo}.`), { statusCode: 400 });
+    const computed = computePromoDiscount(promo);
+    if (promo.applyTo !== 'ALL' && computed === 0) {
+      throw Object.assign(new Error(`This code only applies to ${promo.applyTo}.`), { statusCode: 400 });
+    }
+    discountAmount = computed;
+    appliedPromo = { id: promo.id, code: promo.code, maxUses: promo.maxUses };
+  } else if (autoApplyPublicPromo) {
+    // BE-29: Auto-apply the best eligible public promo even if client passed no code
+    const activePromos = await tx.promo.findMany({
+      where: { vendorId: dbVendorId, isActive: true },
+    });
+    let bestDiscount = 0;
+    let bestPromo: { id: string; code: string; maxUses: number | null } | null = null;
+    for (const p of activePromos) {
+      if (subtotal < p.minOrderValue) continue;
+      if (p.expiresAt && todayIst > getIstDateKey(p.expiresAt)) continue;
+      if (p.maxUses !== null && p.currentUses >= p.maxUses) continue;
+      const amt = computePromoDiscount(p);
+      if (amt > bestDiscount) {
+        bestDiscount = amt;
+        bestPromo = { id: p.id, code: p.code, maxUses: p.maxUses };
       }
     }
-
-    if (promo.type === 'FLAT') {
-      discountAmount = Math.min(promo.value, eligibleTotal);
-    } else if (promo.type === 'PERCENTAGE' || promo.type === 'Percentage discount (%)') {
-      discountAmount = (eligibleTotal * promo.value) / 100;
+    if (bestPromo && bestDiscount > 0) {
+      discountAmount = bestDiscount;
+      appliedPromo = bestPromo;
     }
-
-    discountAmount = Math.round(discountAmount);
-    appliedPromo = { id: promo.id, code: promo.code, maxUses: promo.maxUses };
   }
 
   let checkinOfferDiscount = 0;
@@ -658,6 +696,7 @@ async function deductInventoryAndAuto86(
 
 const razorpayReconciler = createRazorpayReconciler(prisma, {
   allocateDailyToken,
+  allocateFyBillNo,
   deductInventoryAndAuto86,
 });
 
@@ -775,26 +814,40 @@ app.patch('/api/vendors/:vendorId/profile', requireAuth, requireVendorOwner, asy
   }
 });
 
-// 4. Set or Update Master PIN (Salted scrypt)
+// 4. Set or Update Owner PIN (Salted scrypt + weak-PIN rejection)
 app.post('/api/vendors/:vendorId/pin', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
     const pin = String(req.body.pin || '');
     if (!/^\d{4}$/.test(pin)) {
       return res.status(400).json({ error: 'PIN must be exactly 4 digits' });
     }
+    if (isWeakPin(pin)) {
+      return res.status(400).json({ error: 'Choose a less obvious 4-digit PIN' });
+    }
     await prisma.vendor.update({
       where: { id: req.vendorId! },
       data: { masterPin: hashPin(pin) },
     });
-    return res.json({ success: true, message: 'Master PIN securely updated' });
+    clearPinFailures(`owner:${req.vendorId!}`);
+    return res.json({ success: true, message: 'Owner PIN securely updated' });
   } catch {
     return res.status(500).json({ error: 'Failed to update PIN' });
   }
 });
 
-// 5. Verify Master PIN (Owner-Scoped + auto-upgrades legacy plaintext PINs)
+// 5. Verify Owner PIN (Hashed + brute-force rate-limited)
 app.post('/api/vendors/:vendorId/pin/verify', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
+    const rateKey = `owner:${req.vendorId!}`;
+    const limit = checkPinRateLimit(rateKey);
+    if (limit.blocked) {
+      return res.status(429).json({
+        success: false,
+        error: `Too many wrong tries. Wait ${Math.ceil(limit.retryAfterSec / 60)} min.`,
+        retryAfterSec: limit.retryAfterSec,
+      });
+    }
+
     const pin = String(req.body.pin || '');
     const vendor = await prisma.vendor.findUnique({
       where: { id: req.vendorId! },
@@ -804,8 +857,17 @@ app.post('/api/vendors/:vendorId/pin/verify', requireAuth, requireVendorOwner, a
     if (!vendor.masterPin) return res.json({ success: true, isSetupRequired: true });
 
     const { valid, needsUpgrade } = verifyPin(pin, vendor.masterPin);
-    if (!valid) return res.status(401).json({ success: false, error: 'Incorrect PIN' });
+    if (!valid) {
+      const failState = recordPinFailure(rateKey);
+      return res.status(failState.locked ? 429 : 401).json({
+        success: false,
+        error: failState.locked
+          ? 'Too many wrong tries. Locked for 15 minutes.'
+          : `Incorrect PIN (${failState.remaining} tries left)`,
+      });
+    }
 
+    clearPinFailures(rateKey);
     if (needsUpgrade) {
       await prisma.vendor.update({
         where: { id: req.vendorId! },
@@ -896,6 +958,150 @@ app.post('/api/vendors/:vendorId/expenses', requireAuth, requireVendorOwner, asy
     return res.status(500).json({ error: 'Failed to log inventory expense' });
   }
 });
+
+
+// BE-2: Delete a wrong cash entry + immutable audit log
+app.delete('/api/vendors/:vendorId/expenses/:expenseId', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const expenseId = paramStr(req.params.expenseId);
+    const staffId = req.header('x-staff-id') || null;
+
+    const deleted = await prisma.$transaction(async (tx) => {
+      const existing = await tx.dailyExpense.findFirst({
+        where: { id: expenseId, vendorId: req.vendorId! },
+      });
+      if (!existing) return null;
+
+      await tx.dailyExpense.delete({ where: { id: existing.id } });
+      await logVendorAction(tx, {
+        vendorId: req.vendorId!,
+        type: 'EXPENSE_DELETE',
+        actorId: req.auth?.userId ?? null,
+        staffId,
+        amount: existing.amount,
+        text: existing.description || existing.category,
+        meta: { expenseId: existing.id, category: existing.category },
+      });
+      return existing;
+    });
+
+    if (!deleted) return res.status(404).json({ error: 'Expense not found' });
+    return res.json({ success: true, id: deleted.id });
+  } catch {
+    return res.status(500).json({ error: 'Failed to delete expense' });
+  }
+});
+
+// BE-1 (+ BE-20 fields): Save nightly day-close record on the server
+app.post('/api/vendors/:vendorId/day-close', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const {
+      date,
+      skipped,
+      counted,
+      expected,
+      difference,
+      notes,
+      coins,
+      floatForTomorrow,
+      sales,
+      spent,
+      leftovers,
+      soldOutAt,
+      specialDay,
+    } = req.body;
+
+    const dateKey =
+      typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+        ? date.trim()
+        : getIstDateKey();
+
+    const numExpected = Number(expected || 0);
+    const numCounted = skipped || counted === null || counted === undefined ? null : Number(counted);
+    const numDiff =
+      skipped || difference === null || difference === undefined
+        ? numCounted === null
+          ? null
+          : numCounted - numExpected
+        : Number(difference);
+    const numFloat = Number(floatForTomorrow);
+    const safeFloat = Number.isFinite(numFloat) && numFloat >= 0 ? Math.round(numFloat) : 0;
+
+    const record = await prisma.$transaction(async (tx) => {
+      const saved = await tx.dayClose.upsert({
+        where: { vendorId_dateKey: { vendorId: req.vendorId!, dateKey } },
+        update: {
+          skipped: Boolean(skipped),
+          counted: Number.isFinite(numCounted) ? numCounted : null,
+          expected: Number.isFinite(numExpected) ? numExpected : 0,
+          difference: Number.isFinite(numDiff) ? numDiff : null,
+          notes: notes ?? Prisma.DbNull,
+          coins: skipped || coins === null || coins === undefined ? null : Number(coins) || 0,
+          floatForTomorrow: safeFloat,
+          sales: Number(sales) || 0,
+          spent: Number(spent) || 0,
+          leftovers: leftovers ?? Prisma.DbNull,
+          soldOutAt: soldOutAt ?? Prisma.DbNull,
+          specialDay: typeof specialDay === 'string' && specialDay.trim() ? specialDay.trim().slice(0, 60) : null,
+        },
+        create: {
+          vendorId: req.vendorId!,
+          dateKey,
+          skipped: Boolean(skipped),
+          counted: Number.isFinite(numCounted) ? numCounted : null,
+          expected: Number.isFinite(numExpected) ? numExpected : 0,
+          difference: Number.isFinite(numDiff) ? numDiff : null,
+          notes: notes ?? Prisma.DbNull,
+          coins: skipped || coins === null || coins === undefined ? null : Number(coins) || 0,
+          floatForTomorrow: safeFloat,
+          sales: Number(sales) || 0,
+          spent: Number(spent) || 0,
+          leftovers: leftovers ?? Prisma.DbNull,
+          soldOutAt: soldOutAt ?? Prisma.DbNull,
+          specialDay: typeof specialDay === 'string' && specialDay.trim() ? specialDay.trim().slice(0, 60) : null,
+        },
+      });
+
+      if (Number.isFinite(numFloat) && numFloat >= 0) {
+        await tx.vendor.update({
+          where: { id: req.vendorId! },
+          data: { cashFloat: safeFloat, cashFloatDate: dateKey },
+        });
+      }
+
+      await logVendorAction(tx, {
+        vendorId: req.vendorId!,
+        type: 'DAY_CLOSE',
+        actorId: req.auth?.userId ?? null,
+        staffId: req.header('x-staff-id') || null,
+        amount: numCounted,
+        text: skipped ? 'Day closed (count skipped)' : `Day closed (${dateKey})`,
+        meta: { dateKey, diff: numDiff ?? 0, expected: numExpected, counted: numCounted },
+      });
+
+      return saved;
+    });
+
+    return res.json({ success: true, dayClose: record });
+  } catch (err: any) {
+    console.error('Day close error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to save day close' });
+  }
+});
+
+app.get('/api/vendors/:vendorId/day-close', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
+  try {
+    const closings = await prisma.dayClose.findMany({
+      where: { vendorId: req.vendorId! },
+      orderBy: { dateKey: 'desc' },
+      take: 30,
+    });
+    return res.json({ closings });
+  } catch {
+    return res.status(500).json({ error: 'Failed to load day closes' });
+  }
+});
+
 
 app.get('/api/vendors/:vendorId/profit/today', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
@@ -1322,7 +1528,8 @@ app.post('/api/checkout/razorpay/init', async (req, res) => {
       promoCode,
       isParcel,
       verifiedParentOrderId,
-      validCheckinSource
+      validCheckinSource,
+      req.body.skipAutoPromo !== true
     );
 
     if (verified.finalTotal <= 0) {
@@ -1395,13 +1602,14 @@ app.post('/api/orders/:orderId/verify-razorpay', async (req, res) => {
 
     const order = await prisma.order.findUnique({
       where: { id: orderId },
-      select: { id: true, vendorId: true, razorpayOrderId: true, paymentStatus: true, token: true, total: true },
+      select: { id: true, vendorId: true, razorpayOrderId: true, paymentStatus: true, token: true, total: true, billNo: true, },
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
     if (order.paymentStatus === 'PAID') {
       return res.json({
         id: order.id,
         tokenNumber: String(order.token),
+        billNo: order.billNo,
         total: order.total,
         paymentStatus: 'PAID',
       });
@@ -1430,6 +1638,7 @@ app.post('/api/orders/:orderId/verify-razorpay', async (req, res) => {
     return res.json({
       id: confirmed.id,
       tokenNumber: String(confirmed.token),
+      billNo: confirmed.billNo,
       total: confirmed.total,
       paymentStatus: confirmed.paymentStatus,
     });
@@ -1876,6 +2085,9 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
         discountAmount: true,
         packingFee: true,
         createdAt: true,
+        billNo: true, 
+        localToken: true, 
+        offline: true,
         items: {
           select: { name: true, qty: true, price: true },
         },
@@ -1940,7 +2152,8 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
       promoCode,
       isParcel,
       verifiedParentOrderId,
-      validCheckinSource
+      validCheckinSource,
+      req.body.skipAutoPromo !== true
     );
     const paymentConfig = await prisma.paymentData.findUnique({
       where: { vendorId: dbVendorId },
@@ -2012,7 +2225,8 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
         promoCode,
         isParcel,
         verifiedParentOrderId,
-        validCheckinSource
+        validCheckinSource,
+        req.body.skipAutoPromo !== true
       );
 
       if (verifiedRzpPaymentId && finalTotal !== preCheck.finalTotal) {
@@ -2040,6 +2254,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
 
       await deductInventoryAndAuto86(tx, dbVendorId, verifiedItems);
       const nextToken = await allocateDailyToken(tx, dbVendorId);
+      const nextBillNo = await allocateFyBillNo(tx, dbVendorId);
 
       const createdOrder = await tx.order.create({
         data: {
@@ -2056,6 +2271,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
           razorpayPaymentId: verifiedRzpPaymentId,
           promoCode: appliedPromo?.code ?? null,
           discountAmount: discountAmount + checkinOfferDiscount,
+          billNo: nextBillNo,
           packingFee,
           ...(validPushSub ? { pushSubscription: validPushSub } : {}),
           ...(verifiedParentOrderId ? { checkinParentOrderId: verifiedParentOrderId } : {}),
@@ -2078,6 +2294,9 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
       tokenNumber: newOrder.token.toString(),
       total: newOrder.total,
       paymentStatus: newOrder.paymentStatus,
+      billNo: newOrder.billNo, 
+      promoCode: newOrder.promoCode, 
+      discountAmount: newOrder.discountAmount
     });
   } catch (error: any) {
     if (error?.code === 'P2002') {
@@ -2090,7 +2309,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
   }
 });
 
-// Owner-Scoped: Staff Counter POS Order (Allows counter UPI + manual staff discount safely)
+// Owner-Scoped: Staff Counter POS Order (BE-14 idempotent + offline sync + BE-12 FY billNo)
 app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
     const dbVendorId = req.vendorId!;
@@ -2102,35 +2321,192 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
       paymentMode,
       packIt,
       manualDiscount,
+      clientOrderId: bodyClientOrderId,
+      clientTotal,
+      offline,
+      occurredAt,
+      localToken,
+      localBillNo,
+      paymentStatus: bodyPaymentStatus,
+      staffId,
+      deviceId,
+      meta,
     } = req.body;
+
+    const rawClientOrderId = String(bodyClientOrderId || req.header('idempotency-key') || '').trim();
+    const clientOrderId = rawClientOrderId ? rawClientOrderId.slice(0, 80) : null;
+    const isOfflineSync = Boolean(offline);
 
     const normalizedMode = String(paymentMode || 'CASH').trim().toUpperCase();
     if (!['CASH', 'UPI', 'CARD'].includes(normalizedMode)) {
       return res.status(400).json({ error: 'Unsupported counter payment mode' });
     }
 
+    const cleanLocalBillNo =
+      typeof localBillNo === 'string' && localBillNo.trim() ? localBillNo.trim().slice(0, 24) : null;
+    const cleanLocalToken =
+      typeof localToken === 'string' && localToken.trim() ? localToken.trim().slice(0, 24) : null;
+
+    // 1. Idempotency fast-path: repeat clientOrderId returns original order (never duplicates)
+    if (clientOrderId) {
+      const existing = await prisma.order.findFirst({
+        where: { vendorId: dbVendorId, clientOrderId },
+      });
+      if (existing) {
+        if (isOfflineSync && !existing.offline) {
+          const patched = await prisma.order.update({
+            where: { id: existing.id },
+            data: {
+              offline: true,
+              ...(cleanLocalBillNo ? { billNo: cleanLocalBillNo } : {}),
+              ...(cleanLocalToken ? { localToken: cleanLocalToken } : {}),
+              kitchenStatus: 'completed',
+              status: 'completed',
+              servedAt: existing.servedAt || new Date(),
+            },
+          });
+          return res.status(200).json({
+            id: patched.id,
+            tokenNumber: patched.localToken || String(patched.token),
+            billNo: patched.billNo,
+            total: patched.total,
+            duplicate: true,
+          });
+        }
+        return res.status(200).json({
+          id: existing.id,
+          tokenNumber: existing.localToken || String(existing.token),
+          billNo: existing.billNo,
+          total: existing.total,
+          duplicate: true,
+        });
+      }
+    }
+
     const isParcel = Boolean(packIt);
     const rawDiscount = Math.max(0, Math.floor(Number(manualDiscount) || 0));
+    const parsedOccurredAt =
+      isOfflineSync && occurredAt && !Number.isNaN(new Date(occurredAt).getTime())
+        ? new Date(occurredAt)
+        : null;
+    const cleanPaymentStatus =
+      ['PAID', 'UNPAID', 'PENDING'].includes(String(bodyPaymentStatus || '').toUpperCase())
+        ? String(bodyPaymentStatus).toUpperCase()
+        : 'PAID';
+    const cleanStaffId =
+      typeof staffId === 'string' && staffId.trim()
+        ? staffId.trim().slice(0, 64)
+        : req.header('x-staff-id') || null;
+    const cleanDeviceId =
+      typeof deviceId === 'string' && deviceId.trim()
+        ? deviceId.trim().slice(0, 64)
+        : req.header('x-device-id') || null;
 
     const newOrder = await prisma.$transaction(async (tx) => {
-      const { verifiedItems, subtotal, packingFee } = await calculateVerifiedCart(
-        tx,
-        dbVendorId,
-        items,
-        undefined,
-        isParcel
-      );
+      let orderItemsToCreate: Array<{ menuItemId?: string | null; name: string; qty: number; price: number }> = [];
+      let deductibleItems: VerifiedCartItem[] = [];
+      let safeDiscount = 0;
+      let packingFee = isParcel ? PACKING_FEE_INR : 0;
+      let finalTotal = 0;
 
-      const safeDiscount = Math.min(rawDiscount, subtotal);
-      const finalTotal = Math.max(0, Math.round(subtotal - safeDiscount + packingFee));
+      if (isOfflineSync) {
+        // Offline sync: keep the device prices & total printed on the customer's slip
+        if (!Array.isArray(items) || items.length === 0) {
+          throw Object.assign(new Error('Cart cannot be empty'), { statusCode: 400 });
+        }
+        const ids = items
+          .map((i: any) => (i?.menuItemId || i?.id ? String(i.menuItemId || i.id) : null))
+          .filter((x): x is string => Boolean(x));
+        const dbMenu = ids.length
+          ? await tx.menuItem.findMany({
+              where: { vendorId: dbVendorId, id: { in: ids } },
+              include: { recipes: { include: { inventoryItem: true } } },
+            })
+          : [];
 
-      await deductInventoryAndAuto86(tx, dbVendorId, verifiedItems);
+        let subtotal = 0;
+        for (const raw of items) {
+          const qty = Math.floor(Number(raw?.qty));
+          if (!Number.isFinite(qty) || qty <= 0 || qty > 99) {
+            throw Object.assign(new Error('Invalid item quantity'), { statusCode: 400 });
+          }
+          const reqId = raw?.menuItemId || raw?.id ? String(raw.menuItemId || raw.id) : null;
+          const match = reqId ? dbMenu.find((m) => m.id === reqId) : undefined;
+          const unitPrice = Number.isFinite(Number(raw?.price)) && Number(raw.price) >= 0
+            ? Number(raw.price)
+            : match
+            ? Number(match.price)
+            : 0;
+          const itemName = String(raw?.name || match?.name || 'Item').slice(0, 120);
+          subtotal += unitPrice * qty;
+          orderItemsToCreate.push({
+            menuItemId: match?.id || reqId || null,
+            name: itemName,
+            qty,
+            price: unitPrice,
+          });
+          if (match && match.recipes.length > 0) {
+            deductibleItems.push({
+              menuItemId: match.id,
+              name: match.name,
+              category: match.category,
+              price: unitPrice,
+              qty,
+              recipes: match.recipes.map((r) => ({
+                inventoryItemId: r.inventoryItemId,
+                quantityUsed: Number(r.quantityUsed),
+                inventoryItem: {
+                  id: r.inventoryItem.id,
+                  name: r.inventoryItem.name,
+                  unit: r.inventoryItem.unit,
+                  currentStock: Number(r.inventoryItem.currentStock),
+                },
+              })),
+            });
+          }
+        }
+        safeDiscount = Math.min(rawDiscount, subtotal);
+        const computed = Math.max(0, Math.round(subtotal - safeDiscount + packingFee));
+        finalTotal =
+          typeof clientTotal === 'number' && Number.isFinite(clientTotal) && clientTotal >= 0
+            ? Math.round(clientTotal)
+            : computed;
+      } else {
+        const verified = await calculateVerifiedCart(tx, dbVendorId, items, undefined, isParcel);
+        deductibleItems = verified.verifiedItems;
+        packingFee = verified.packingFee;
+        safeDiscount = Math.min(rawDiscount, verified.subtotal);
+        finalTotal = Math.max(0, Math.round(verified.subtotal - safeDiscount + packingFee));
+        orderItemsToCreate = verified.verifiedItems.map((item) => ({
+          menuItemId: item.menuItemId,
+          name: item.name,
+          qty: item.qty,
+          price: item.price,
+        }));
+      }
+
+      if (deductibleItems.length > 0) {
+        await deductInventoryAndAuto86(tx, dbVendorId, deductibleItems);
+      }
+
       const nextToken = await allocateDailyToken(tx, dbVendorId);
+      const billNo = isOfflineSync && cleanLocalBillNo
+        ? cleanLocalBillNo
+        : await allocateFyBillNo(tx, dbVendorId);
 
-      const createdOrder = await tx.order.create({
+      return tx.order.create({
         data: {
           vendorId: dbVendorId,
           token: nextToken,
+          localToken: cleanLocalToken,
+          billNo,
+          clientOrderId,
+          offline: isOfflineSync,
+          receivedAt: isOfflineSync ? new Date() : null,
+          ...(parsedOccurredAt ? { createdAt: parsedOccurredAt } : {}),
+          staffId: cleanStaffId,
+          deviceId: cleanDeviceId,
+          paymentUnverified: Boolean(meta?.unverified),
           customerName: String(customerName || 'Counter Walk-up').slice(0, 120),
           customerPhone: String(customerPhone || '0000000000').slice(0, 20),
           paymentMode: normalizedMode,
@@ -2138,28 +2514,42 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
           total: finalTotal,
           discountAmount: safeDiscount,
           packingFee,
-          kitchenStatus: 'pending',
-          paymentStatus: 'PAID',
-          items: {
-            create: verifiedItems.map((item) => ({
-              name: item.name,
-              qty: item.qty,
-              price: item.price,
-            })),
-          },
+          // Offline bills were already served from printed KOT — never ring the kitchen late
+          kitchenStatus: isOfflineSync ? 'completed' : 'pending',
+          status: isOfflineSync ? 'completed' : 'received',
+          servedAt: isOfflineSync ? new Date() : null,
+          paymentStatus: cleanPaymentStatus,
+          items: { create: orderItemsToCreate },
         },
       });
-
-      return createdOrder;
     });
 
     return res.status(201).json({
       id: newOrder.id,
-      tokenNumber: newOrder.token.toString(),
+      tokenNumber: newOrder.localToken || newOrder.token.toString(),
+      billNo: newOrder.billNo,
       total: newOrder.total,
     });
   } catch (error: any) {
-    if (error.statusCode) {
+    // Handle concurrent duplicate clientOrderId race cleanly
+    if (error?.code === 'P2002') {
+      const fallbackKey = String(req.body?.clientOrderId || req.header('idempotency-key') || '').trim();
+      if (fallbackKey) {
+        const existing = await prisma.order.findFirst({
+          where: { vendorId: req.vendorId!, clientOrderId: fallbackKey },
+        });
+        if (existing) {
+          return res.status(200).json({
+            id: existing.id,
+            tokenNumber: existing.localToken || String(existing.token),
+            billNo: existing.billNo,
+            total: existing.total,
+            duplicate: true,
+          });
+        }
+      }
+    }
+    if (error?.statusCode) {
       return res.status(error.statusCode).json({ error: error.message });
     }
     return res.status(500).json({ error: 'Failed to create counter order' });
@@ -2370,20 +2760,44 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
   }
 });
 
+// BE-5: Update payment status (supports UNPAID undo + immutable audit log)
 app.patch('/api/orders/:orderId/payment-status', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
     const orderId = paramStr(req.params.orderId);
     const paymentStatus = String(req.body.paymentStatus || '').trim().toUpperCase();
-    if (!['PENDING', 'PAID', 'FAILED'].includes(paymentStatus)) {
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 120) : '';
+    if (!['PENDING', 'UNPAID', 'PAID', 'FAILED'].includes(paymentStatus)) {
       return res.status(400).json({ error: 'Invalid payment status' });
     }
 
-    const updated = await prisma.order.updateMany({
-      where: { id: orderId, vendorId: req.vendorId! },
-      data: { paymentStatus },
-    });
-    if (updated.count !== 1) return res.status(404).json({ error: 'Order not found' });
+    const updated = await prisma.$transaction(async (tx) => {
+      const existing = await tx.order.findFirst({
+        where: { id: orderId, vendorId: req.vendorId! },
+        select: { id: true, token: true, total: true, paymentStatus: true },
+      });
+      if (!existing) return null;
 
+      await tx.order.update({
+        where: { id: existing.id },
+        data: { paymentStatus },
+      });
+
+      const isUndo = existing.paymentStatus === 'PAID' && (paymentStatus === 'UNPAID' || paymentStatus === 'PENDING');
+      await logVendorAction(tx, {
+        vendorId: req.vendorId!,
+        type: isUndo ? 'UNDO_PAID' : 'PAYMENT_STATUS',
+        actorId: req.auth?.userId ?? null,
+        staffId: req.header('x-staff-id') || null,
+        orderId: existing.id,
+        amount: existing.total,
+        text: reason || `Payment changed ${existing.paymentStatus} → ${paymentStatus}`,
+        meta: { token: existing.token, from: existing.paymentStatus, to: paymentStatus, reason },
+      });
+
+      return existing;
+    });
+
+    if (!updated) return res.status(404).json({ error: 'Order not found' });
     return res.json({ success: true, id: orderId, paymentStatus });
   } catch {
     return res.status(500).json({ error: 'Failed to update payment status' });
@@ -2512,6 +2926,7 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
       queueTokens,
       aheadCount,
       etaMinutes,
+      billNo: order.billNo,
     });
   } catch (err) {
     console.error('Order status fetch error:', err);
