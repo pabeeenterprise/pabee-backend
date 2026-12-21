@@ -45,6 +45,8 @@ model Vendor {
   orders       Order[]
   promos       Promo[]
   paymentData  PaymentData?
+  dayCloses    DayClose[]
+  actionLogs   ActionLog[]
 }
 
 model VendorDailyCounter {
@@ -145,6 +147,16 @@ model Order {
   promoCode            String?
   discountAmount       Float       @default(0)
   packingFee           Float       @default(0)
+  billNo               String?
+  clientOrderId        String?
+  offline              Boolean     @default(false)
+  localToken           String?
+  receivedAt           DateTime?
+  staffId              String?
+  deviceId             String?
+  paymentUnverified    Boolean     @default(false)
+
+  @@unique([vendorId, clientOrderId])
 }
 
 model OrderItem {
@@ -224,4 +236,54 @@ model WebhookEvent {
   id          String   @id
   eventType   String
   processedAt DateTime @default(now())
+}
+
+model VendorFyBillCounter {
+  vendorId    String
+  fyKey       String
+  lastBillSeq Int    @default(0)
+
+  @@id([vendorId, fyKey])
+}
+
+model DayClose {
+  id               String   @id @default(uuid())
+  vendorId         String
+  vendor           Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  dateKey          String
+  skipped          Boolean  @default(false)
+  counted          Float?
+  expected         Float
+  difference       Float?
+  notes            Json?
+  coins            Float?
+  floatForTomorrow Float    @default(0)
+  sales            Float    @default(0)
+  spent            Float    @default(0)
+  leftovers        Json?
+  soldOutAt        Json?
+  specialDay       String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([vendorId, dateKey])
+  @@index([vendorId, createdAt])
+}
+
+model ActionLog {
+  id         String   @id @default(uuid())
+  vendorId   String
+  vendor     Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  type       String
+  actorId    String?
+  staffId    String?
+  staffName  String?
+  orderId    String?
+  amount     Float?
+  text       String?
+  meta       Json?
+  occurredAt DateTime @default(now())
+  receivedAt DateTime @default(now())
+
+  @@index([vendorId, occurredAt])
 }
