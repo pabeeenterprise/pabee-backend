@@ -47,6 +47,10 @@ model Vendor {
   paymentData  PaymentData?
   dayCloses    DayClose[]
   actionLogs   ActionLog[]
+  printerSettings   Json?
+  pinResetCodeHash  String?
+  pinResetExpiresAt DateTime?
+  staffMembers      StaffMember[]
 }
 
 model VendorDailyCounter {
@@ -155,6 +159,8 @@ model Order {
   staffId              String?
   deviceId             String?
   paymentUnverified    Boolean     @default(false)
+  customerNote      String?
+  cancelReason      String?
 
   @@unique([vendorId, clientOrderId])
 }
@@ -284,6 +290,35 @@ model ActionLog {
   meta       Json?
   occurredAt DateTime @default(now())
   receivedAt DateTime @default(now())
+  deviceId          String?
 
   @@index([vendorId, occurredAt])
+}
+
+model StaffMember {
+  id        String   @id @default(uuid())
+  vendorId  String
+  vendor    Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  name      String
+  role      String   @default("staff")
+  pinHash   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([vendorId, name])
+  @@index([vendorId])
+}
+
+model Lead {
+  id        String   @id @default(uuid())
+  name      String
+  phone     String
+  business  String?
+  type      String?
+  plan      String?
+  message   String?
+  source    String   @default("landing")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
