@@ -378,7 +378,7 @@ async function calculateVerifiedCart(
     qty: Math.floor(Number(i?.qty)),
   }));
 
-  if (requested.some((r) => !Number.isFinite(r.qty) || r.qty <= 0 || r.qty > 50)) {
+  if (requested.some((r) => !Number.isFinite(r.qty) || r.qty <= 0 || r.qty > 20)) {
     throw Object.assign(new Error('Invalid item quantity'), { statusCode: 400 });
   }
 
@@ -1899,8 +1899,8 @@ app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async
     if (!Number.isFinite(numValue) || numValue <= 0) {
       return res.status(400).json({ error: 'Discount value must be greater than 0' });
     }
-    if (isPct && (numValue < 1 || numValue > 100)) {
-      return res.status(400).json({ error: 'Percentage discount must be between 1 and 100' });
+    if (isPct && (numValue < 1 || numValue > 90)) {
+      return res.status(400).json({ error: 'Percentage discount must be between 1 and 90' });
     }
     if (!Number.isFinite(numMinOrder) || numMinOrder < 0) {
       return res.status(400).json({ error: 'Minimum order value must be 0 or more' });
@@ -2825,6 +2825,7 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
         body: `Please collect your order from ${pushJob.storeName}.`,
         tag: `order-ready-${pushJob.orderId}`,
         orderId: pushJob.orderId,
+        token: pushJob.token,
         url: `/?vendor=${encodeURIComponent(pushJob.vendorId)}&track=${encodeURIComponent(pushJob.orderId)}`,
       });
 

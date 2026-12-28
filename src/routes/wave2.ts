@@ -246,7 +246,7 @@ export function createWave2Router(
           staffId: 'st_owner',
           staffName: 'Owner',
           text: `Added ${member.name}`,
-          meta: { action: 'added', targetStaffId: member.id, targetName: member.name },
+          meta: { change: 'added', targetStaffId: member.id, targetName: member.name },
         });
         return member;
       });
@@ -297,7 +297,7 @@ export function createWave2Router(
           staffId: 'st_owner',
           staffName: 'Owner',
           text: logParts.join('; '),
-          meta: { action: updateData.pinHash ? 'pin_reset' : 'renamed', targetStaffId: existing.id },
+          meta: { change: updateData.pinHash ? 'pin_reset' : 'renamed', targetStaffId: existing.id },
         });
       });
 
@@ -328,7 +328,7 @@ export function createWave2Router(
           staffId: 'st_owner',
           staffName: 'Owner',
           text: `Removed ${existing.name}`,
-          meta: { action: 'removed', targetStaffId: existing.id, targetName: existing.name },
+          meta: { change: 'removed', targetStaffId: existing.id, targetName: existing.name },
         });
         return existing;
       });

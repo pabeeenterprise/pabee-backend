@@ -51,6 +51,7 @@ model Vendor {
   pinResetCodeHash  String?
   pinResetExpiresAt DateTime?
   staffMembers      StaffMember[]
+  ownerAlerts  OwnerAlert[]
 }
 
 model VendorDailyCounter {
@@ -321,4 +322,22 @@ model Lead {
   createdAt DateTime @default(now())
 
   @@index([createdAt])
+}
+
+model OwnerAlert {
+  id         String    @id @default(uuid())
+  vendorId   String
+  vendor     Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  eventId    String
+  type       String
+  staffName  String?
+  orderToken String?
+  amount     Float?
+  text       String?
+  ack        Boolean   @default(false)
+  ackAt      DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([vendorId, eventId])
+  @@index([vendorId, createdAt])
 }
