@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import compression from 'compression';
-import { PrismaClient,Prisma } from '@prisma/client';
+import { PrismaClient, Prisma } from '@prisma/client';
 import { Webhook } from 'svix';
 import { ClerkExpressRequireAuth } from '@clerk/clerk-sdk-node';
 import Razorpay from 'razorpay';
@@ -11,6 +11,8 @@ import * as webpushModule from 'web-push';
 import type { PushSubscription } from 'web-push';
 import { createCheckinRouter, mergeCheckinConfig, OFFER_TEMPLATES } from './routes/checkin';
 import { getVendorRazorpayContext } from './utils/razorpayClient';
+import { createWave2Router } from './routes/wave2';
+import { isValidHexColor, isValidRazorpayKeyId, isValidUpiId } from './utils/wave2Validation';
 import {
   createRazorpayReconciler,
   verifyRazorpayWebhookSignature,
@@ -24,7 +26,7 @@ import {
   recordPinFailure,
 } from './utils/wave1Helpers';
 
-const webpush = 
+const webpush =
   typeof webpushModule.setVapidDetails === 'function'
     ? webpushModule
     : (webpushModule as unknown as { default?: typeof webpushModule }).default;
@@ -305,6 +307,7 @@ app.post(
 
 app.use(express.json());
 app.use(createCheckinRouter(prisma, [requireAuth, requireVendorOwner]));
+app.use(createWave2Router(prisma, [requireAuth, requireVendorOwner], { hashPin, verifyPin }));
 
 // Auto-Seed Default Menu for empty fresh databases
 async function seedDatabase() {
@@ -534,7 +537,7 @@ async function calculateVerifiedCart(
         select: { id: true },
       }),
     ]);
-  
+
     if (parentOrder && !priorRedemption && vendorRow?.checkinConfig) {
       const cfg = mergeCheckinConfig(vendorRow.checkinConfig);
       if (cfg.enabled && cfg.offerItemId) {
@@ -546,7 +549,7 @@ async function calculateVerifiedCart(
       }
     }
   }
-  
+
   const packingFee = packIt ? PACKING_FEE_INR : 0;
   const finalTotal = Math.max(
     0,
@@ -624,8 +627,8 @@ async function deductInventoryAndAuto86(
           name: recipe.inventoryItem.name,
           unit: recipe.inventoryItem.unit,
           totalNeeded: qtyUsed,
-        }); 
-      } 
+        });
+      }
     }
   }
 
@@ -692,7 +695,6 @@ async function deductInventoryAndAuto86(
 
   return stockAlerts;
 }
-
 
 const razorpayReconciler = createRazorpayReconciler(prisma, {
   allocateDailyToken,
@@ -959,7 +961,6 @@ app.post('/api/vendors/:vendorId/expenses', requireAuth, requireVendorOwner, asy
   }
 });
 
-
 // BE-2: Delete a wrong cash entry + immutable audit log
 app.delete('/api/vendors/:vendorId/expenses/:expenseId', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
@@ -1101,7 +1102,6 @@ app.get('/api/vendors/:vendorId/day-close', requireAuth, requireVendorOwner, asy
     return res.status(500).json({ error: 'Failed to load day closes' });
   }
 });
-
 
 app.get('/api/vendors/:vendorId/profit/today', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
@@ -1368,12 +1368,22 @@ app.post('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, asyn
       razorpayWebhookSecret,
       isActive,
     } = req.body;
+
+    const cleanUpi = typeof upiId === 'string' ? upiId.trim() : '';
+    const cleanRzpKey = typeof razorpayKeyId === 'string' ? razorpayKeyId.trim() : '';
+    if (cleanUpi && !isValidUpiId(cleanUpi)) {
+      return res.status(400).json({ error: 'Invalid UPI ID format (e.g. name@okaxis)' });
+    }
+    if (cleanRzpKey && !isValidRazorpayKeyId(cleanRzpKey)) {
+      return res.status(400).json({ error: 'Invalid Razorpay Key ID (must start with rzp_test_ or rzp_live_)' });
+    }
+
     const trimmedSecret = typeof razorpayKeySecret === 'string' ? razorpayKeySecret.trim() : '';
     const secureSecret = trimmedSecret ? encrypt(trimmedSecret) : undefined;
     const trimmedWebhookSecret =
       typeof razorpayWebhookSecret === 'string' ? razorpayWebhookSecret.trim() : '';
     const secureWebhookSecret = trimmedWebhookSecret ? encrypt(trimmedWebhookSecret) : undefined;
-    const secureUpi = upiId ? encrypt(String(upiId).trim()) : '';
+    const secureUpi = cleanUpi ? encrypt(cleanUpi) : '';
 
     await prisma.paymentData.upsert({
       where: { vendorId: req.vendorId! },
@@ -1381,7 +1391,7 @@ app.post('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, asyn
         paymentType,
         upiId: secureUpi,
         qrImagePath,
-        razorpayKeyId,
+        razorpayKeyId: cleanRzpKey,
         ...(secureSecret ? { razorpayKeySecret: secureSecret } : {}),
         ...(secureWebhookSecret ? { razorpayWebhookSecret: secureWebhookSecret } : {}),
         isActive,
@@ -1391,7 +1401,7 @@ app.post('/api/vendors/:vendorId/payment', requireAuth, requireVendorOwner, asyn
         paymentType: paymentType || 'UPI',
         upiId: secureUpi,
         qrImagePath: qrImagePath || '',
-        razorpayKeyId: razorpayKeyId || '',
+        razorpayKeyId: cleanRzpKey,
         razorpayKeySecret: secureSecret || '',
         razorpayWebhookSecret: secureWebhookSecret || '',
         isActive: isActive ?? true,
@@ -1488,6 +1498,7 @@ app.post('/api/checkout/razorpay/init', async (req, res) => {
       tableId,
       customerName,
       customerPhone,
+      customerNote,
       items,
       promoCode,
       packIt,
@@ -1509,6 +1520,10 @@ app.post('/api/checkout/razorpay/init', async (req, res) => {
     }
 
     const validPushSub = sanitizePushSubscription(pushSubscription);
+    const cleanNote =
+      typeof customerNote === 'string' && customerNote.trim()
+        ? customerNote.trim().slice(0, 200)
+        : null;
     const validCheckinSource =
       checkinSource === 'rem' || checkinSource === 'off' ? checkinSource : null;
     let verifiedParentOrderId: string | null = null;
@@ -1549,6 +1564,7 @@ app.post('/api/checkout/razorpay/init', async (req, res) => {
         token: 0, // Assigned atomically only after payment is captured
         customerName: String(customerName || 'Online Order').slice(0, 120),
         customerPhone: String(customerPhone || '0000000000').slice(0, 20),
+        customerNote: cleanNote,
         paymentMode: 'RAZORPAY',
         paymentStatus: 'PENDING',
         status: 'awaiting_payment',
@@ -1602,7 +1618,15 @@ app.post('/api/orders/:orderId/verify-razorpay', async (req, res) => {
 
     const order = await prisma.order.findUnique({
       where: { id: orderId },
-      select: { id: true, vendorId: true, razorpayOrderId: true, paymentStatus: true, token: true, total: true, billNo: true, },
+      select: {
+        id: true,
+        vendorId: true,
+        razorpayOrderId: true,
+        paymentStatus: true,
+        token: true,
+        total: true,
+        billNo: true,
+      },
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
     if (order.paymentStatus === 'PAID') {
@@ -1836,7 +1860,7 @@ app.delete('/api/vendors/:vendorId/menu/:itemId', requireAuth, requireVendorOwne
 
 // --- OFFERS & PROMOS ROUTES ---
 
-// Public: Active Promos
+// Public: Active Promos (BE-8 filters out exhausted promos)
 app.get('/api/vendors/:vendorId/promos', async (req, res) => {
   try {
     const dbVendorId = await getDbVendorId(req.params.vendorId);
@@ -1851,13 +1875,16 @@ app.get('/api/vendors/:vendorId/promos', async (req, res) => {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return res.json({ promos });
+    const availablePromos = promos.filter(
+      (p) => p.maxUses === null || p.currentUses < p.maxUses
+    );
+    return res.json({ promos: availablePromos });
   } catch {
     return res.status(500).json({ error: 'Failed to fetch promos' });
   }
 });
 
-// Owner-Scoped: Create or Update Promo
+// Owner-Scoped: Create Promo (BE-8 guard-rails: unique code, flat < minOrder, valid maxUses & future expiry)
 app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   try {
     const { code, type, value, minOrderValue, maxUses, expiresAt, applyTo } = req.body;
@@ -1867,6 +1894,7 @@ app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async
     const numValue = Number(value);
     const numMinOrder = Number(minOrderValue || 0);
     const isPct = type === 'PERCENTAGE' || type === 'Percentage discount (%)';
+    const isFlat = type === 'FLAT';
 
     if (!Number.isFinite(numValue) || numValue <= 0) {
       return res.status(400).json({ error: 'Discount value must be greater than 0' });
@@ -1876,6 +1904,17 @@ app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async
     }
     if (!Number.isFinite(numMinOrder) || numMinOrder < 0) {
       return res.status(400).json({ error: 'Minimum order value must be 0 or more' });
+    }
+    if (isFlat && numMinOrder <= numValue) {
+      return res.status(400).json({
+        error: 'Flat discount must be strictly less than minimum order value',
+      });
+    }
+
+    const parsedMaxUses =
+      maxUses !== undefined && maxUses !== null && maxUses !== '' ? Number(maxUses) : null;
+    if (parsedMaxUses !== null && (!Number.isInteger(parsedMaxUses) || parsedMaxUses <= 0)) {
+      return res.status(400).json({ error: 'Max uses must be a positive whole number' });
     }
 
     let parsedExpiry: Date | null = null;
@@ -1887,35 +1926,31 @@ app.post('/api/vendors/:vendorId/promos', requireAuth, requireVendorOwner, async
       if (Number.isNaN(parsedExpiry.getTime())) {
         return res.status(400).json({ error: 'Invalid expiry date' });
       }
+      if (getIstDateKey(parsedExpiry) < getIstDateKey(new Date())) {
+        return res.status(400).json({ error: 'Expiry date cannot be in the past' });
+      }
     }
 
-    const savedPromo = await prisma.promo.upsert({
-      where: {
-        vendorId_code: { vendorId: req.vendorId!, code: cleanCode },
-      },
-      update: {
-        type,
-        value: numValue,
-        minOrderValue: numMinOrder,
-        maxUses: maxUses ? Number(maxUses) : null,
-        expiresAt: parsedExpiry,
-        isActive: true,
-        applyTo: applyTo || 'ALL',
-      },
-      create: {
+    const savedPromo = await prisma.promo.create({
+      data: {
         vendorId: req.vendorId!,
         code: cleanCode,
         type,
         value: numValue,
         minOrderValue: numMinOrder,
-        maxUses: maxUses ? Number(maxUses) : null,
+        maxUses: parsedMaxUses,
         expiresAt: parsedExpiry,
         isActive: true,
         applyTo: applyTo || 'ALL',
       },
     });
-    return res.json(savedPromo);
+    return res.status(201).json(savedPromo);
   } catch (error: any) {
+    if (error?.code === 'P2002') {
+      return res.status(409).json({
+        error: `Promo code ${String(req.body?.code || '').trim().toUpperCase()} already exists`,
+      });
+    }
     return res.status(500).json({ error: error.message || 'Failed to save promo' });
   }
 });
@@ -2080,13 +2115,15 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
         kitchenStatus: true,
         customerName: true,
         customerPhone: true,
+        customerNote: true,
+        cancelReason: true,
         tableId: true,
         promoCode: true,
         discountAmount: true,
         packingFee: true,
         createdAt: true,
-        billNo: true, 
-        localToken: true, 
+        billNo: true,
+        localToken: true,
         offline: true,
         items: {
           select: { name: true, qty: true, price: true },
@@ -2096,7 +2133,8 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
     });
 
     return res.json({ orders });
-  } catch {
+  } catch (error: any) {
+    console.error('Sales fetch error:', error?.code || '', error?.message || error);
     return res.status(500).json({ error: 'Failed to fetch sales data' });
   }
 });
@@ -2107,36 +2145,41 @@ app.get('/api/vendors/:vendorId/sales', requireAuth, requireVendorOwner, async (
 app.post('/api/orders', async (req, res) => {
   try {
     const {
-  vendorId,
-  tableId,
-  customerName,
-  customerPhone,
-  items,
-  paymentMode,
-  promoCode,
-  packIt,
-  razorpayOrderId,
-  razorpayPaymentId,
-  razorpaySignature,
-  pushSubscription,
-  checkinParentOrderId,
-  checkinSource,
-} = req.body;
+      vendorId,
+      tableId,
+      customerName,
+      customerPhone,
+      customerNote,
+      items,
+      paymentMode,
+      promoCode,
+      packIt,
+      razorpayOrderId,
+      razorpayPaymentId,
+      razorpaySignature,
+      pushSubscription,
+      checkinParentOrderId,
+      checkinSource,
+    } = req.body;
 
     const validPushSub = sanitizePushSubscription(pushSubscription);
+    const cleanNote =
+      typeof customerNote === 'string' && customerNote.trim()
+        ? customerNote.trim().slice(0, 200)
+        : null;
     const dbVendorId = await getDbVendorId(vendorId);
     if (!dbVendorId) return res.status(404).json({ error: 'Vendor not found' });
 
     const validCheckinSource =
-  checkinSource === 'rem' || checkinSource === 'off' ? checkinSource : null;
-let verifiedParentOrderId: string | null = null;
-if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
-  const parent = await prisma.order.findFirst({
-    where: { id: checkinParentOrderId.trim(), vendorId: dbVendorId },
-    select: { id: true },
-  });
-  if (parent) verifiedParentOrderId = parent.id;
-}
+      checkinSource === 'rem' || checkinSource === 'off' ? checkinSource : null;
+    let verifiedParentOrderId: string | null = null;
+    if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
+      const parent = await prisma.order.findFirst({
+        where: { id: checkinParentOrderId.trim(), vendorId: dbVendorId },
+        select: { id: true },
+      });
+      if (parent) verifiedParentOrderId = parent.id;
+    }
 
     const normalizedMode = String(paymentMode || 'CASH').trim().toUpperCase();
     const allowedModes = ['CASH', 'UPI', 'RAZORPAY', 'ONLINE', 'CARD'];
@@ -2262,6 +2305,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
           token: nextToken,
           customerName: String(customerName || 'Counter Order').slice(0, 120),
           customerPhone: String(customerPhone || '0000000000').slice(0, 20),
+          customerNote: cleanNote,
           paymentMode: normalizedMode,
           paymentStatus: verifiedRzpPaymentId ? 'PAID' : 'PENDING',
           tableId: String(tableId || 'Counter').slice(0, 40),
@@ -2278,6 +2322,7 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
           ...(verifiedParentOrderId && validCheckinSource ? { checkinSource: validCheckinSource } : {}),
           items: {
             create: verifiedItems.map((item) => ({
+              menuItemId: item.menuItemId,
               name: item.name,
               qty: item.qty,
               price: item.price,
@@ -2294,9 +2339,9 @@ if (typeof checkinParentOrderId === 'string' && checkinParentOrderId.trim()) {
       tokenNumber: newOrder.token.toString(),
       total: newOrder.total,
       paymentStatus: newOrder.paymentStatus,
-      billNo: newOrder.billNo, 
-      promoCode: newOrder.promoCode, 
-      discountAmount: newOrder.discountAmount
+      billNo: newOrder.billNo,
+      promoCode: newOrder.promoCode,
+      discountAmount: newOrder.discountAmount,
     });
   } catch (error: any) {
     if (error?.code === 'P2002') {
@@ -2317,6 +2362,7 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
       tableId,
       customerName,
       customerPhone,
+      customerNote,
       items,
       paymentMode,
       packIt,
@@ -2333,6 +2379,10 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
       meta,
     } = req.body;
 
+    const cleanNote =
+      typeof customerNote === 'string' && customerNote.trim()
+        ? customerNote.trim().slice(0, 200)
+        : null;
     const rawClientOrderId = String(bodyClientOrderId || req.header('idempotency-key') || '').trim();
     const clientOrderId = rawClientOrderId ? rawClientOrderId.slice(0, 80) : null;
     const isOfflineSync = Boolean(offline);
@@ -2432,11 +2482,12 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
           }
           const reqId = raw?.menuItemId || raw?.id ? String(raw.menuItemId || raw.id) : null;
           const match = reqId ? dbMenu.find((m) => m.id === reqId) : undefined;
-          const unitPrice = Number.isFinite(Number(raw?.price)) && Number(raw.price) >= 0
-            ? Number(raw.price)
-            : match
-            ? Number(match.price)
-            : 0;
+          const unitPrice =
+            Number.isFinite(Number(raw?.price)) && Number(raw.price) >= 0
+              ? Number(raw.price)
+              : match
+              ? Number(match.price)
+              : 0;
           const itemName = String(raw?.name || match?.name || 'Item').slice(0, 120);
           subtotal += unitPrice * qty;
           orderItemsToCreate.push({
@@ -2490,9 +2541,10 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
       }
 
       const nextToken = await allocateDailyToken(tx, dbVendorId);
-      const billNo = isOfflineSync && cleanLocalBillNo
-        ? cleanLocalBillNo
-        : await allocateFyBillNo(tx, dbVendorId);
+      const billNo =
+        isOfflineSync && cleanLocalBillNo
+          ? cleanLocalBillNo
+          : await allocateFyBillNo(tx, dbVendorId);
 
       return tx.order.create({
         data: {
@@ -2509,6 +2561,7 @@ app.post('/api/vendors/:vendorId/counter-orders', requireAuth, requireVendorOwne
           paymentUnverified: Boolean(meta?.unverified),
           customerName: String(customerName || 'Counter Walk-up').slice(0, 120),
           customerPhone: String(customerPhone || '0000000000').slice(0, 20),
+          customerNote: cleanNote,
           paymentMode: normalizedMode,
           tableId: String(tableId || (isParcel ? 'Parcel' : 'Counter')).slice(0, 40),
           total: finalTotal,
@@ -2618,12 +2671,13 @@ app.get('/api/vendors/:vendorId/kitchen-queue', requireAuth, requireVendorOwner,
       .filter((item): item is NonNullable<typeof item> => item !== null);
 
     return res.json({ orders, outOfStockItems });
-  } catch (error) {
+  } catch (error: any) {
+    console.error('Kitchen queue error:', error?.code || '', error?.message || error);
     return res.status(500).json({ error: 'Failed to load kitchen queue' });
   }
 });
 
-// Owner-Scoped: Atomic Kitchen Status Update (Prevents double-restock on cancel)
+// Owner-Scoped: Atomic Kitchen Status Update (BE-6 cancelReason + audit log, BE-13 push orderId)
 app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner, async (req: AuthedRequest, res) => {
   const orderId = paramStr(req.params.orderId);
   const status = String(req.body.status || '').toLowerCase();
@@ -2631,6 +2685,11 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
   if (!validStatuses.includes(status)) {
     return res.status(400).json({ error: 'Invalid kitchen status' });
   }
+
+  const cancelReason =
+    typeof req.body.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 160)
+      : null;
 
   try {
     type PushJob = {
@@ -2667,10 +2726,30 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
             vendorId: req.vendorId!,
             kitchenStatus: { notIn: ['cancelled', 'rejected'] },
           },
-          data: { kitchenStatus: status, status, pushSubscription: Prisma.DbNull },
+          data: { kitchenStatus: status, status, cancelReason, pushSubscription: Prisma.DbNull },
         });
 
         if (cancelGate.count === 1) {
+          await logVendorAction(tx, {
+            vendorId: req.vendorId!,
+            type: 'ORDER_CANCEL',
+            actorId: req.auth?.userId ?? null,
+            staffId: req.header('x-staff-id') || null,
+            orderId: existingOrder.id,
+            amount: existingOrder.total,
+            text: cancelReason || 'Order cancelled',
+            meta: {
+              token: existingOrder.token,
+              reason: cancelReason,
+              stage:
+                existingOrder.paymentStatus === 'PAID'
+                  ? 'afterPaid'
+                  : existingOrder.kitchenStatus === 'ready'
+                  ? 'afterReady'
+                  : 'pending',
+            },
+          });
+
           const affectedMenuItemIds = new Set<string>();
 
           for (const orderItem of existingOrder.items) {
@@ -2745,7 +2824,8 @@ app.patch('/api/orders/:orderId/kitchen-status', requireAuth, requireVendorOwner
         title: `Order #${pushJob.token} is ready!`,
         body: `Please collect your order from ${pushJob.storeName}.`,
         tag: `order-ready-${pushJob.orderId}`,
-        url: `/?vendor=${encodeURIComponent(pushJob.vendorId)}`,
+        orderId: pushJob.orderId,
+        url: `/?vendor=${encodeURIComponent(pushJob.vendorId)}&track=${encodeURIComponent(pushJob.orderId)}`,
       });
 
       webpush.sendNotification(pushJob.subscription, payload, { TTL: 1800 }).catch((err) => {
@@ -2848,69 +2928,70 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
         ? 0
         : Math.max(3, (aheadCount + 1) * 3);
 
-        let checkinPayload: {
-          reminderMsg?: string;
-          offerTitle?: string;
-          offerBody?: string;
-          offerItemId?: string | null;
-          offerItemName?: string;
-          offerPrice?: number;
-          regularPrice?: number;
-          offerAvailable?: boolean;
-        } | null = null;
-        
-        if (order.reminderSentAt || order.offerSentAt) {
-          const cfg = mergeCheckinConfig(order.vendor?.checkinConfig);
-          let offerItem: { id: string; name: string; price: number; available: boolean } | null = null;
-          if (order.offerSentAt && cfg.offerItemId) {
-            offerItem = await prisma.menuItem.findFirst({
-              where: { id: cfg.offerItemId, vendorId: order.vendorId },
-              select: { id: true, name: true, price: true, available: true },
-            });
-          }
-          checkinPayload = {
-            ...(order.reminderSentAt ? { reminderMsg: cfg.reminderMsg } : {}),
-            ...(order.offerSentAt && offerItem
-              ? {
-                  offerTitle: `Offer for you · ₹${cfg.offerPrice}`,
-                  offerBody: OFFER_TEMPLATES[cfg.offerTemplateIdx]
-                    .replace('{i}', offerItem.name)
-                    .replace('{p}', String(cfg.offerPrice)),
-                  offerItemId: offerItem.id,
-                  offerItemName: offerItem.name,
-                  offerPrice: cfg.offerPrice,
-                  regularPrice: Number(offerItem.price),
-                  offerAvailable: offerItem.available !== false,
-                }
-              : {}),
-          };
-        }    
+    let checkinPayload: {
+      reminderMsg?: string;
+      offerTitle?: string;
+      offerBody?: string;
+      offerItemId?: string | null;
+      offerItemName?: string;
+      offerPrice?: number;
+      regularPrice?: number;
+      offerAvailable?: boolean;
+    } | null = null;
 
-    
-        let pendingUpi: { upiId?: string; qrImagePath?: string } | null = null;
-        if (order.paymentMode === 'UPI' && order.paymentStatus !== 'PAID') {
-          const payCfg = await prisma.paymentData.findUnique({
-            where: { vendorId: order.vendorId },
-            select: { isActive: true, paymentType: true, upiId: true, qrImagePath: true },
-          });
-          if (payCfg?.isActive && payCfg.paymentType === 'UPI') {
-            pendingUpi = {
-              upiId: safeDecrypt(payCfg.upiId) || undefined,
-              qrImagePath: payCfg.qrImagePath || undefined,
-            };
-          }
-        }
-    
-        return res.json({
-          id: order.id,
-          token: order.token,
-          status: order.kitchenStatus,
-          kitchenStatus: order.kitchenStatus,
-          paymentMode: order.paymentMode,
-          paymentStatus: order.paymentStatus,
-          pendingUpi,
+    if (order.reminderSentAt || order.offerSentAt) {
+      const cfg = mergeCheckinConfig(order.vendor?.checkinConfig);
+      let offerItem: { id: string; name: string; price: number; available: boolean } | null = null;
+      if (order.offerSentAt && cfg.offerItemId) {
+        offerItem = await prisma.menuItem.findFirst({
+          where: { id: cfg.offerItemId, vendorId: order.vendorId },
+          select: { id: true, name: true, price: true, available: true },
+        });
+      }
+      checkinPayload = {
+        ...(order.reminderSentAt ? { reminderMsg: cfg.reminderMsg } : {}),
+        ...(order.offerSentAt && offerItem
+          ? {
+              offerTitle: `Offer for you · ₹${cfg.offerPrice}`,
+              offerBody: OFFER_TEMPLATES[cfg.offerTemplateIdx]
+                .replace('{i}', offerItem.name)
+                .replace('{p}', String(cfg.offerPrice)),
+              offerItemId: offerItem.id,
+              offerItemName: offerItem.name,
+              offerPrice: cfg.offerPrice,
+              regularPrice: Number(offerItem.price),
+              offerAvailable: offerItem.available !== false,
+            }
+          : {}),
+      };
+    }
+
+    let pendingUpi: { upiId?: string; qrImagePath?: string } | null = null;
+    if (order.paymentMode === 'UPI' && order.paymentStatus !== 'PAID') {
+      const payCfg = await prisma.paymentData.findUnique({
+        where: { vendorId: order.vendorId },
+        select: { isActive: true, paymentType: true, upiId: true, qrImagePath: true },
+      });
+      if (payCfg?.isActive && payCfg.paymentType === 'UPI') {
+        pendingUpi = {
+          upiId: safeDecrypt(payCfg.upiId) || undefined,
+          qrImagePath: payCfg.qrImagePath || undefined,
+        };
+      }
+    }
+
+    return res.json({
+      id: order.id,
+      token: order.token,
+      status: order.kitchenStatus,
+      kitchenStatus: order.kitchenStatus,
+      paymentMode: order.paymentMode,
+      paymentStatus: order.paymentStatus,
+      pendingUpi,
       total: order.total,
       tableId: order.tableId,
+      customerNote: order.customerNote,
+      cancelReason: order.cancelReason,
       vendorName: order.vendor?.name || 'OrderUstaad',
       servedAt: order.servedAt,
       reminderSentAt: order.reminderSentAt,
@@ -2933,6 +3014,7 @@ app.get('/api/orders/:orderId/status', async (req, res) => {
     return res.status(500).json({ error: 'Failed to load order status' });
   }
 });
+
 // Dev-only Mock OTP (Disabled automatically in production)
 if (process.env.NODE_ENV !== 'production') {
   app.post('/api/otp/send', (req, res) => {
@@ -3022,6 +3104,9 @@ app.patch('/api/vendors/:vendorId/branding', requireAuth, requireVendorOwner, as
       themeMode, accentColor, fontFamily, buttonRoundness,
       logoUrl, bannerUrl, showOfferStrip, offerText,
     } = req.body;
+    if (accentColor !== undefined && !isValidHexColor(String(accentColor))) {
+      return res.status(400).json({ error: 'Accent color must be a valid hex code (e.g. #E5B35C)' });
+    }
 
     const updatedVendor = await prisma.vendor.update({
       where: { id: req.vendorId! },
