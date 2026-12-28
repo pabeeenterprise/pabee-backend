@@ -19,9 +19,32 @@ interface AuthedRequest extends Request {
   vendorId?: string;
 }
 
+type ParsedActionRow = {
+  eventId: string;
+  logRow: Prisma.ActionLogCreateManyInput;
+  metaObj: Record<string, unknown> | null;
+};
+
 function paramStr(val: string | string[] | undefined): string {
   if (!val) return '';
   return Array.isArray(val) ? String(val[0] || '') : String(val);
+}
+
+function isRiskyAction(ev: {
+  type: string;
+  amount?: number | null;
+  meta?: Record<string, unknown> | null;
+}): boolean {
+  const meta = ev.meta && typeof ev.meta === 'object' ? ev.meta : {};
+  const amt = Number(ev.amount) || 0;
+
+  if (ev.type === 'UNDO_PAID' || ev.type === 'EXPENSE_DELETE') return true;
+  if (ev.type === 'ORDER_CANCEL' && (meta.stage === 'afterPaid' || meta.stage === 'afterReady')) return true;
+  if (ev.type === 'BILL_REPRINT' && Number(meta.n) >= 2) return true;
+  if (ev.type === 'DISCOUNT' && (amt > 20 || Number(meta.pct) > 15)) return true;
+  if (ev.type === 'EXPENSE_ADD' && amt > 500) return true;
+  if (ev.type === 'DAY_CLOSE' && Math.abs(Number(meta.diff) || 0) > 50) return true;
+  return false;
 }
 
 const LEAD_WINDOW_MS = 10 * 60 * 1000;
@@ -47,7 +70,12 @@ export function createWave2Router(
       if (hit && now - hit.start < LEAD_WINDOW_MS && hit.count >= LEAD_MAX_PER_IP) {
         return res.status(429).json({ error: 'Too many requests. Please try again later.' });
       }
-      leadHits.set(ip, !hit || now - hit.start >= LEAD_WINDOW_MS ? { count: 1, start: now } : { count: hit.count + 1, start: hit.start });
+      leadHits.set(
+        ip,
+        !hit || now - hit.start >= LEAD_WINDOW_MS
+          ? { count: 1, start: now }
+          : { count: hit.count + 1, start: hit.start }
+      );
 
       const name = String(req.body?.name || '').trim().slice(0, 80);
       const phone = normalizeIndianMobile(String(req.body?.phone || ''));
@@ -136,7 +164,7 @@ export function createWave2Router(
           pinResetExpiresAt: expiresAt,
         },
       });
-      recordPinFailure(rateKey); // Cap reset-request frequency to 5 per 15 min
+      recordPinFailure(rateKey);
 
       const [local, domain] = vendor.email.split('@');
       const masked = local && domain ? `${local.slice(0, 2)}***@${domain}` : 'login email';
@@ -261,7 +289,7 @@ export function createWave2Router(
   router.patch('/api/vendors/:vendorId/staff/:staffId', ...ownerGuards, async (req: AuthedRequest, res: Response) => {
     try {
       const staffId = paramStr(req.params.staffId);
-      if (staffId === 'st_owner') return res.status(400).json({ success: false, error: 'Cannot modify owner row here' });
+      if (staffId === 'st_owner') return res.status(400).json({ success: false, error: 'owner' });
 
       const existing = await prisma.staffMember.findFirst({
         where: { id: staffId, vendorId: req.vendorId! },
@@ -312,7 +340,7 @@ export function createWave2Router(
   router.delete('/api/vendors/:vendorId/staff/:staffId', ...ownerGuards, async (req: AuthedRequest, res: Response) => {
     try {
       const staffId = paramStr(req.params.staffId);
-      if (staffId === 'st_owner') return res.status(400).json({ success: false, error: 'Cannot remove owner' });
+      if (staffId === 'st_owner') return res.status(400).json({ success: false, error: 'owner' });
 
       const removed = await prisma.$transaction(async (tx) => {
         const existing = await tx.staffMember.findFirst({
@@ -360,7 +388,9 @@ export function createWave2Router(
           where: { id: req.vendorId! },
           select: { masterPin: true },
         });
-        if (!vendor?.masterPin) return res.status(400).json({ success: false, isSetupRequired: true, error: 'Owner PIN not set yet' });
+        if (!vendor?.masterPin) {
+          return res.status(400).json({ success: false, isSetupRequired: true, error: 'Owner PIN not set yet' });
+        }
 
         const { valid, needsUpgrade } = deps.verifyPin(pin, vendor.masterPin);
         if (!valid) {
@@ -393,41 +423,103 @@ export function createWave2Router(
     }
   });
 
-  // --- BE-16: Append-Only Staff Action Log (De-duplicated by Event ID, Server Timestamp) ---
+  // --- BE-16 + BE-17: Append-Only Staff Action Log + Risky Owner Alert Creation ---
   router.post('/api/vendors/:vendorId/action-log', ...ownerGuards, async (req: AuthedRequest, res: Response) => {
     try {
-      const rawEvents = Array.isArray(req.body?.events) ? req.body.events : [];
+      const rawEvents: unknown[] = Array.isArray(req.body?.events) ? req.body.events : [];
       if (rawEvents.length === 0) return res.json({ success: true, stored: 0 });
 
       const now = new Date();
-      const rows: Prisma.ActionLogCreateManyInput[] = rawEvents.slice(0, 200).map((ev: any) => {
-        const parsedTime = ev?.occurredAt && !Number.isNaN(new Date(ev.occurredAt).getTime())
-          ? new Date(ev.occurredAt)
-          : now;
-        const amt = Number(ev?.amount);
+      const parsedRows: ParsedActionRow[] = rawEvents.slice(0, 200).map((raw) => {
+        const ev = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+        const parsedTime =
+          typeof ev.occurredAt === 'string' && !Number.isNaN(new Date(ev.occurredAt).getTime())
+            ? new Date(ev.occurredAt)
+            : now;
+        const amt =
+          ev.amount !== undefined && ev.amount !== null && ev.amount !== ''
+            ? Number(ev.amount)
+            : NaN;
+        const eventId =
+          typeof ev.id === 'string' && ev.id.trim()
+            ? ev.id.trim().slice(0, 80)
+            : crypto.randomUUID();
+        const metaObj =
+          ev.meta && typeof ev.meta === 'object' && !Array.isArray(ev.meta)
+            ? (ev.meta as Record<string, unknown>)
+            : null;
+
         return {
-          ...(typeof ev?.id === 'string' && ev.id.trim() ? { id: ev.id.trim().slice(0, 80) } : {}),
-          vendorId: req.vendorId!,
-          type: String(ev?.type || 'UNKNOWN').trim().slice(0, 48),
-          actorId: req.auth?.userId ?? null,
-          staffId: ev?.staffId ? String(ev.staffId).slice(0, 64) : (req.header('x-staff-id') || null),
-          staffName: ev?.staffName ? String(ev.staffName).slice(0, 64) : null,
-          deviceId: ev?.deviceId ? String(ev.deviceId).slice(0, 64) : (req.header('x-device-id') || null),
-          orderId: ev?.orderId ? String(ev.orderId).slice(0, 80) : null,
-          amount: Number.isFinite(amt) ? amt : null,
-          text: ev?.text ? String(ev.text).slice(0, 240) : null,
-          ...(ev?.meta && typeof ev.meta === 'object' ? { meta: ev.meta as Prisma.InputJsonValue } : {}),
-          occurredAt: parsedTime,
-          receivedAt: now,
+          eventId,
+          logRow: {
+            id: eventId,
+            vendorId: req.vendorId!,
+            type: typeof ev.type === 'string' && ev.type.trim() ? ev.type.trim().slice(0, 48) : 'UNKNOWN',
+            actorId: req.auth?.userId ?? null,
+            staffId:
+              typeof ev.staffId === 'string' && ev.staffId.trim()
+                ? ev.staffId.trim().slice(0, 64)
+                : req.header('x-staff-id') || null,
+            staffName:
+              typeof ev.staffName === 'string' && ev.staffName.trim()
+                ? ev.staffName.trim().slice(0, 64)
+                : null,
+            deviceId:
+              typeof ev.deviceId === 'string' && ev.deviceId.trim()
+                ? ev.deviceId.trim().slice(0, 64)
+                : req.header('x-device-id') || null,
+            orderId:
+              typeof ev.orderId === 'string' && ev.orderId.trim()
+                ? ev.orderId.trim().slice(0, 80)
+                : null,
+            amount: Number.isFinite(amt) ? amt : null,
+            text:
+              typeof ev.text === 'string' && ev.text.trim()
+                ? ev.text.trim().slice(0, 240)
+                : null,
+            ...(metaObj ? { meta: metaObj as Prisma.InputJsonValue } : {}),
+            occurredAt: parsedTime,
+            receivedAt: now,
+          },
+          metaObj,
         };
       });
 
-      const inserted = await prisma.actionLog.createMany({
-        data: rows,
-        skipDuplicates: true,
+      const alertRows: Prisma.OwnerAlertCreateManyInput[] = parsedRows
+        .filter(({ logRow, metaObj }) =>
+          isRiskyAction({ type: logRow.type, amount: logRow.amount, meta: metaObj })
+        )
+        .map(({ eventId, logRow, metaObj }) => ({
+          id: `al_${eventId}`.slice(0, 84),
+          vendorId: req.vendorId!,
+          eventId,
+          type: logRow.type,
+          staffName: logRow.staffName ?? null,
+          orderToken:
+            metaObj?.token !== undefined && metaObj?.token !== null
+              ? String(metaObj.token).slice(0, 24)
+              : null,
+          amount: logRow.amount ?? null,
+          text: logRow.text ?? null,
+          ack: false,
+          createdAt: now,
+        }));
+
+      const inserted = await prisma.$transaction(async (tx) => {
+        const resLog = await tx.actionLog.createMany({
+          data: parsedRows.map((p) => p.logRow),
+          skipDuplicates: true,
+        });
+        if (alertRows.length > 0) {
+          await tx.ownerAlert.createMany({
+            data: alertRows,
+            skipDuplicates: true,
+          });
+        }
+        return resLog.count;
       });
 
-      return res.json({ success: true, stored: inserted.count });
+      return res.json({ success: true, stored: inserted });
     } catch (err: any) {
       console.error('Action log POST error:', err?.message || err);
       return res.status(500).json({ error: 'Failed to store action log' });
@@ -457,6 +549,61 @@ export function createWave2Router(
       return res.json({ events });
     } catch {
       return res.status(500).json({ error: 'Failed to load action log' });
+    }
+  });
+
+  // --- BE-17: Owner Alerts Feed & Acknowledge ---
+  router.get('/api/vendors/:vendorId/owner-alerts', ...ownerGuards, async (req: AuthedRequest, res: Response) => {
+    try {
+      const sinceRaw = typeof req.query.since === 'string' ? req.query.since.trim() : '';
+      const sinceDate =
+        sinceRaw && !Number.isNaN(new Date(sinceRaw).getTime()) ? new Date(sinceRaw) : null;
+
+      const istNow = new Date(Date.now() + 330 * 60 * 1000);
+      const istTodayKey = istNow.toISOString().slice(0, 10);
+      const startOfIstToday = new Date(`${istTodayKey}T00:00:00.000+05:30`);
+
+      const rows = await prisma.ownerAlert.findMany({
+        where: {
+          vendorId: req.vendorId!,
+          ...(sinceDate
+            ? { createdAt: { gt: sinceDate } }
+            : { OR: [{ ack: false }, { createdAt: { gte: startOfIstToday } }] }),
+        },
+        orderBy: { createdAt: 'asc' },
+        take: 100,
+      });
+
+      return res.json({
+        alerts: rows.map((a) => ({
+          id: a.id,
+          eventId: a.eventId,
+          type: a.type,
+          staffName: a.staffName ?? undefined,
+          orderToken: a.orderToken ?? undefined,
+          amount: a.amount ?? undefined,
+          text: a.text ?? undefined,
+          at: a.createdAt.toISOString(),
+          ack: a.ack,
+        })),
+      });
+    } catch (err: any) {
+      console.error('Owner alerts GET error:', err?.message || err);
+      return res.status(500).json({ error: 'Failed to load owner alerts' });
+    }
+  });
+
+  router.post('/api/vendors/:vendorId/owner-alerts/:alertId/ack', ...ownerGuards, async (req: AuthedRequest, res: Response) => {
+    try {
+      const alertId = paramStr(req.params.alertId);
+      const updated = await prisma.ownerAlert.updateMany({
+        where: { id: alertId, vendorId: req.vendorId! },
+        data: { ack: true, ackAt: new Date() },
+      });
+      if (updated.count !== 1) return res.status(404).json({ error: 'Alert not found' });
+      return res.json({ success: true });
+    } catch {
+      return res.status(500).json({ error: 'Failed to acknowledge alert' });
     }
   });
 
