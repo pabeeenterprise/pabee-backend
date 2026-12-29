@@ -52,6 +52,9 @@ model Vendor {
   pinResetExpiresAt DateTime?
   staffMembers      StaffMember[]
   ownerAlerts  OwnerAlert[]
+  addonPairs    AddonPair[]
+  prepComponents PrepComponent[]
+  customers      Customer[]
 }
 
 model VendorDailyCounter {
@@ -110,6 +113,9 @@ model MenuItem {
   emoji        String?
   remarks      String?
   badgeLabel   String?
+  station      String?
+  aliases      String?
+  components   Json?
 
   createdAt    DateTime @default(now())
   updatedAt    DateTime @default(now()) @updatedAt
@@ -152,6 +158,7 @@ model Order {
   promoCode            String?
   discountAmount       Float       @default(0)
   packingFee           Float       @default(0)
+  stationStatus        Json?
   billNo               String?
   clientOrderId        String?
   offline              Boolean     @default(false)
@@ -340,4 +347,92 @@ model OwnerAlert {
 
   @@unique([vendorId, eventId])
   @@index([vendorId, createdAt])
+}
+
+model AddonPair {
+  id            String   @id @default(uuid())
+  vendorId      String
+  vendor        Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  triggerItemId String
+  suggestItemId String
+  message       String?
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@unique([vendorId, triggerItemId, suggestItemId])
+  @@index([vendorId, active])
+}
+
+model PrepComponent {
+  id        String   @id @default(uuid())
+  vendorId  String
+  vendor    Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  name      String
+  unit      String   @default("pcs")
+  station   String   @default("fryer")
+  batchSize Int      @default(10)
+  holdMin   Int      @default(90)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@index([vendorId])
+}
+
+model Customer {
+  id            String            @id @default(uuid())
+  vendorId      String
+  vendor        Vendor            @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  name          String?
+  vegOnly       Boolean           @default(false)
+  googleEmail   String?
+  googleSub     String?
+  phone         String?
+  phoneVerified Boolean           @default(false)
+  devices       CustomerDevice[]
+  consents      CustomerConsent[]
+  otps          CustomerOtp[]
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @default(now()) @updatedAt
+
+  @@unique([vendorId, googleEmail])
+  @@unique([vendorId, phone])
+  @@index([vendorId])
+}
+
+model CustomerDevice {
+  id         String   @id @default(uuid())
+  vendorId   String
+  deviceId   String
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@unique([vendorId, deviceId])
+  @@index([customerId])
+}
+
+model CustomerConsent {
+  id            String   @id @default(uuid())
+  customerId    String
+  customer      Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  purpose       String
+  granted       Boolean
+  noticeVersion String   @default("v1")
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@unique([customerId, purpose])
+}
+
+model CustomerOtp {
+  id         String   @id @default(uuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  phone      String
+  codeHash   String
+  attempts   Int      @default(0)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  @@index([customerId, phone])
 }

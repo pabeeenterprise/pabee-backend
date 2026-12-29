@@ -12,6 +12,8 @@ import type { PushSubscription } from 'web-push';
 import { createCheckinRouter, mergeCheckinConfig, OFFER_TEMPLATES } from './routes/checkin';
 import { getVendorRazorpayContext } from './utils/razorpayClient';
 import { createWave2Router } from './routes/wave2';
+import { createWave3Router } from './routes/wave3';
+import { createCustomersRouter } from './routes/customers';
 import { isValidHexColor, isValidRazorpayKeyId, isValidUpiId } from './utils/wave2Validation';
 import {
   createRazorpayReconciler,
@@ -308,6 +310,8 @@ app.post(
 app.use(express.json());
 app.use(createCheckinRouter(prisma, [requireAuth, requireVendorOwner]));
 app.use(createWave2Router(prisma, [requireAuth, requireVendorOwner], { hashPin, verifyPin }));
+app.use(createWave3Router(prisma, [requireAuth, requireVendorOwner]));
+app.use(createCustomersRouter(prisma));
 
 // Auto-Seed Default Menu for empty fresh databases
 async function seedDatabase() {
